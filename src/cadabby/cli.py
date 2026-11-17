@@ -94,6 +94,12 @@ def parse_cli_actor(value: str) -> str:
     return value
 
 
+def parse_verify_actor(value: str) -> str:
+    """argparse `type=` for `verify --agent` / `--actor`: accepts `<kind>:<id>` or bare `<id>` (as `agent:<id>`)."""
+    candidate = value if ":" in value else f"agent:{value}"
+    return parse_cli_actor(candidate)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     """Scaffold a fresh vault structure conforming to §2.1, §7.6 and §9."""
     raw_target = getattr(args, "target_path", None) or getattr(args, "vault", None)
@@ -423,7 +429,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             raise InvalidArgumentError("Aborted: confirmation token did not match; nothing was written")
         is_human = True
     elif args.agent:
-        actor = args.agent if args.agent.startswith(("agent:", "process:")) else f"agent:{args.agent}"
+        try:
+            actor = parse_verify_actor(args.agent)
+        except argparse.ArgumentTypeError as e:
+            raise InvalidArgumentError(str(e)) from None
         is_human = False
         reviewed_hash = None
     else:
@@ -436,7 +445,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             vault=vault,
             cid_or_path=args.cid,
             actor=actor,
-            method=args.method or ("manual-review" if is_human else "automated-check"),
+            method=args.method or ("manual-review" if is_human else "source-crosscheck"),
             is_human_authorized=is_human,
             cache=cache,
             expected_body_hash=reviewed_hash,
@@ -691,6 +700,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         antigravity=args.antigravity,
         claude=args.claude,
         all_targets=args.all,
+        skill=getattr(args, "skill", False),
         is_global=is_global,
         uninstall=args.uninstall,
         dry_run=args.dry_run,
@@ -890,7 +900,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--json", action="store_true", help="Output the result as JSON (the MCP payload)")
     who = p_verify.add_mutually_exclusive_group()
     who.add_argument("--human", action="store_true", help="Stamp as human:<user> (requires TTY)")
-    who.add_argument("--agent", help="Stamp as agent:<name>")
+    who.add_argument(
+        "--agent",
+        "--actor",
+        dest="agent",
+        type=parse_verify_actor,
+        help="Stamp as agent:<name> (or process:<id>)",
+    )
     p_verify.set_defaults(func=cmd_verify)
 
     # Operator commands, never exposed over MCP (§5.1).
@@ -913,6 +929,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install = subparsers.add_parser("install", parents=[vault_parent], help="Install harness integrations (§7.6)")
     p_install.add_argument("--antigravity", action="store_true", help="Install Antigravity plugin")
     p_install.add_argument("--claude", action="store_true", help="Install Claude Code MCP configuration")
+    p_install.add_argument("--skill", action="store_true", help="Install standalone Cadabby skill bundle")
     p_install.add_argument("--all", action="store_true", help="Install into all supported harnesses")
     p_install.add_argument(
         "--global",

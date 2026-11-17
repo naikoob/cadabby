@@ -378,14 +378,33 @@ def default_claude_path(vault_path: Path | str | None = None, is_global: bool = 
     return Path(vault_path).resolve() / FILE_MCP
 
 
-def _wrong_kind(dest: Path, want: str) -> str | None:
+def default_skill_path(vault_path: Path | str | None = None, is_global: bool = False) -> Path:
+    """Default path for standalone Cadabby skill installation (§7.6).
+
+    When is_global is False and a vault_path is provided, targets
+    `<vault>/.agents/skills/cadabby-wiki`. Otherwise targets
+    `~/.agents/skills/cadabby-wiki`.
+    """
+    if is_global or vault_path is None:
+        return Path.home() / DIR_AGENTS / "skills" / "cadabby-wiki"
+    return Path(vault_path).resolve() / DIR_AGENTS / "skills" / "cadabby-wiki"
+
+
+def _wrong_kind(
+    dest: Path,
+    want: str,
+    *,
+    label: str = "Antigravity plugin",
+    default_rel: Path | None = None,
+) -> str | None:
     """Reject a destination whose kind cannot hold what we are about to write.
 
-    The two harnesses take structurally different destinations -- Antigravity a
-    plugin directory, Claude a JSON config file -- so a path that is correct for
-    one is a crash for the other. Checking before any write turns a raw errno
-    from deep inside a copytree or a read_text into a message that names the
-    mistake, and keeps --dry-run from previewing an install that cannot happen.
+    The harnesses take structurally different destinations -- Antigravity and
+    standalone skills expect a directory, Claude expects a JSON config file --
+    so a path that is correct for one is a crash for the other. Checking before
+    any write turns a raw errno from deep inside a copytree or a read_text
+    into a message that names the mistake, and keeps --dry-run from previewing
+    an install that cannot happen.
 
     Deliberately not overridable by --force: the flag means "overwrite the
     Cadabby thing you found", not "delete whatever unrelated file or directory
@@ -393,15 +412,16 @@ def _wrong_kind(dest: Path, want: str) -> str | None:
     """
     if want == "dir" and dest.exists() and not dest.is_dir():
         return (
-            f"Conflict: {dest} is a file, but the Antigravity plugin must be a "
+            f"Conflict: {dest} is a file, but the {label} must be a "
             f"directory. Point --path at a directory."
         )
     if want == "dir" and (outer := enclosing_vault(dest)) is not None:
         top = dest.relative_to(outer).parts[0]
         if not top.startswith("."):
+            hint_rel = default_rel or (Path(DIR_AGENTS) / "plugins" / "cadabby")
             return (
                 f"Conflict: {dest} sits inside vault {outer} under '{top}/', which is scanned as a "
-                f"cognitive domain. Omit --path to use {outer / DIR_AGENTS / 'plugins' / 'cadabby'}."
+                f"cognitive domain. Omit --path to use {outer / hint_rel}."
             )
     if want == "file" and dest.is_dir():
         return (
@@ -744,10 +764,132 @@ def uninstall_claude(
     return True, f"Removed Cadabby MCP entry from {dest}"
 
 
+def _is_replaceable_skill_dir(dest: Path) -> bool:
+    """Whether `dest` is a real directory Cadabby may replace/remove: empty, or the cadabby-wiki skill."""
+    if dest.is_symlink() or not dest.is_dir():
+        return False
+    if not any(dest.iterdir()):
+        return True
+    try:
+        lines = (dest / "SKILL.md").read_text("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not lines or lines[0].strip() != "---":
+        return False
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            return False
+        if stripped == "name: cadabby-wiki":
+            return True
+    return False
+
+
+def _refuse_to_delete_skill(dest: Path, action: str) -> str:
+    return (
+        f"Conflict: {dest} is not a Cadabby skill directory (no SKILL.md naming 'cadabby-wiki'); "
+        f"refusing to delete it{action}. Point --path at the skill directory."
+    )
+
+
+def _skill_bundle_files(assets: Path) -> tuple[tuple[str, Path], ...]:
+    """Destination paths relative to skill root mapped to canonical assets (§7.1, §7.6)."""
+    return (
+        ("SKILL.md", assets / "plugins" / "cadabby" / "skills" / "cadabby-wiki" / "SKILL.md"),
+        ("references/AGENTS.md", assets / "vault" / FILE_AGENTS),
+        ("references/STYLE.md", assets / "vault" / FILE_STYLE),
+        ("references/librarian.md", assets / "skills" / "librarian" / "SKILL.md"),
+        ("references/technician.md", assets / "skills" / "technician" / "SKILL.md"),
+    )
+
+
+def _sync_skill_bundle(dest: Path, assets: Path, dry_run: bool, *, within: Path) -> list[str]:
+    """Assemble and sync the standalone skill directory from canonical assets."""
+    changed: list[str] = []
+    for rel, src in _skill_bundle_files(assets):
+        data = src.read_bytes()
+        dst = dest / rel
+        if dst.exists() and contained(within, dst).read_bytes() == data:
+            continue
+        changed.append(rel)
+        if not dry_run:
+            _write_within(within, dst, data)
+    return changed
+
+
+def install_skill(
+    dest_path: Path | None = None,
+    vault_path: Path | str | None = None,
+    is_global: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Install the self-contained standalone Cadabby skill bundle (§7.6).
+
+    Materializes `SKILL.md` and `references/{AGENTS,STYLE,librarian,technician}.md`
+    from `src/cadabby/assets/` so there is zero source duplication in git (§7.1).
+    """
+    skill_rel = Path(DIR_AGENTS) / "skills" / "cadabby-wiki"
+    dest = (dest_path or default_skill_path(vault_path, is_global)).absolute()
+    if (problem := _wrong_kind(dest, "dir", label="Cadabby skill", default_rel=skill_rel)) is not None:
+        return False, problem
+
+    assets = get_assets_dir()
+    within = Path(vault_path).resolve() if (vault_path is not None and dest_path is None and not is_global) else dest
+
+    if dest.is_symlink():
+        if not force:
+            return False, f"Conflict: {dest} links to {dest.resolve()}. Use --force to overwrite with standalone skill."
+        if dry_run:
+            return True, f"[dry-run] Would replace symlink at {dest} with standalone Cadabby skill"
+        dest.unlink()
+        _sync_skill_bundle(dest, assets, dry_run=False, within=dest)
+        return True, f"Installed standalone Cadabby skill to {dest}"
+
+    if dest.exists() and not _is_replaceable_skill_dir(dest):
+        if not force:
+            return False, f"Conflict: Directory already exists at {dest}. Use --force to overwrite."
+        return False, _refuse_to_delete_skill(dest, ", even with --force")
+
+    existed = dest.exists()
+    changed = _sync_skill_bundle(dest, assets, dry_run=dry_run, within=within if existed else dest)
+    if not changed:
+        return True, f"Standalone Cadabby skill already installed at {dest} (unchanged)."
+    if dry_run:
+        verb = "update" if existed else "install"
+        return True, f"[dry-run] Would {verb} standalone Cadabby skill at {dest} ({len(changed)} file(s))"
+    return True, f"Installed standalone Cadabby skill to {dest} ({len(changed)} file(s))"
+
+
+def uninstall_skill(
+    dest_path: Path | None = None,
+    vault_path: Path | str | None = None,
+    is_global: bool = False,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Uninstall standalone Cadabby skill bundle."""
+    skill_rel = Path(DIR_AGENTS) / "skills" / "cadabby-wiki"
+    dest = (dest_path or default_skill_path(vault_path, is_global)).absolute()
+    if (problem := _wrong_kind(dest, "dir", label="Cadabby skill", default_rel=skill_rel)) is not None:
+        return False, problem
+    if not dest.exists() and not dest.is_symlink():
+        return True, f"Standalone Cadabby skill not found at {dest} (nothing to uninstall)."
+    if not dest.is_symlink() and not _is_replaceable_skill_dir(dest):
+        return False, _refuse_to_delete_skill(dest, "; nothing removed")
+    if dry_run:
+        return True, f"[dry-run] Would remove {dest}"
+    if dest.is_symlink():
+        dest.unlink()
+    else:
+        shutil.rmtree(dest)
+    return True, f"Removed standalone Cadabby skill from {dest}"
+
+
 def run_install(
     antigravity: bool = False,
     claude: bool = False,
     all_targets: bool = False,
+    skill: bool = False,
     is_global: bool = False,
     uninstall: bool = False,
     dry_run: bool = False,
@@ -758,20 +900,18 @@ def run_install(
     """Execute harness installer based on CLI parameters."""
     target_ag = antigravity or all_targets
     target_claude = claude or all_targets
+    target_skill = skill
 
-    if not target_ag and not target_claude:
-        raise InvalidArgumentError("Please specify a target harness: --antigravity, --claude, or --all")
+    if not target_ag and not target_claude and not target_skill:
+        raise InvalidArgumentError("Please specify a target harness: --antigravity, --claude, --skill, or --all")
 
-    # One --path cannot serve both harnesses: Antigravity wants a plugin
-    # directory and Claude wants a JSON config file, so no single value is
-    # correct for both. Refusing here rather than per-target matters because
-    # the targets are applied in sequence -- Antigravity would create its
-    # directory, Claude would then fail on it, and there is no rollback.
-    if dest_path is not None and target_ag and target_claude:
+    # One --path cannot serve multiple targets: Antigravity/skill want directories
+    # and Claude wants a JSON config file, and each directory target expects its
+    # own structure. Refusing before any write prevents partial installs.
+    if dest_path is not None and (bool(target_ag) + bool(target_claude) + bool(target_skill)) > 1:
         raise InvalidArgumentError(
-            "--path takes a single destination, but this installs to two targets of "
-            "different kinds (an Antigravity plugin directory and a Claude JSON config "
-            "file). Run the command once per harness."
+            "--path takes a single destination, but multiple targets were selected. "
+            "Run the command once per target."
         )
 
     success = True
@@ -816,11 +956,30 @@ def run_install(
         success = success and ok
         messages.append(msg)
 
+    if target_skill:
+        if uninstall:
+            ok, msg = uninstall_skill(
+                dest_path=dest_path,
+                vault_path=vault_path,
+                is_global=is_global,
+                dry_run=dry_run,
+            )
+        else:
+            ok, msg = install_skill(
+                dest_path=dest_path,
+                vault_path=vault_path,
+                is_global=is_global,
+                force=force,
+                dry_run=dry_run,
+            )
+        success = success and ok
+        messages.append(msg)
+
     # Refresh the vault-local shims that belong to no single harness. Skipped
-    # for --global (which configures the user environment, not a vault) and for
-    # --uninstall (which removes what install added to harness config, not the
-    # vault's own scaffolding -- that is what deleting the vault is for).
-    if success and not uninstall and not is_global and vault_path is not None:
+    # for --global (which configures the user environment, not a vault), for
+    # --uninstall, and for standalone --skill exports that do not ask to sync
+    # harness integrations.
+    if success and not uninstall and not is_global and vault_path is not None and (target_ag or target_claude):
         ok, msg = refresh_vault_shims(vault_path, dry_run=dry_run)
         success = success and ok
         messages.append(msg)

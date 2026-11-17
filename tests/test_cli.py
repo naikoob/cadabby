@@ -1300,7 +1300,18 @@ class TestCliWriteJson(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def test_write_verbs_print_the_mcp_payload(self):
-        made = self._json("scaffold", "Cli Json", "--type", "concept", "--desc", "d", "--body", "# Cli Json\n\nBody text.")
+        made = self._json(
+            "scaffold",
+            "Cli Json",
+            "--type",
+            "concept",
+            "--desc",
+            "d",
+            "--sources",
+            "raw/karpathy-llm-wiki-gist.md",
+            "--body",
+            "# Cli Json\n\nBody text.",
+        )
         self.assertEqual(set(made), {"cid", "rel_path", "source_hash", "trust_tier", "warnings"})
         self.assertIn("Body text.", (self.vault_root / made["rel_path"]).read_text("utf-8"))
         edited = self._json("update", made["cid"], "--patch-frontmatter", '{"status": "active"}',
@@ -1308,6 +1319,61 @@ class TestCliWriteJson(unittest.TestCase):
         self.assertNotEqual(edited["source_hash"], made["source_hash"])
         verified = self._json("verify", made["cid"])
         self.assertLessEqual({"cid", "actor", "of", "trust_tier", "already_verified", "warnings"}, set(verified))
+
+    def test_cli_verify_without_method_defaults_to_source_crosscheck(self):
+        """C84: omitting --method on CLI verify defaults to source-crosscheck and enforces --actor."""
+        from cadabby.cli import main
+
+        unsourced = self._json("scaffold", "Unsourced Cli", "--type", "concept", "--desc", "d")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["verify", unsourced["cid"], "--vault", str(self.vault_root), "--agent", "claude", "--json"])
+        self.assertNotEqual(ctx.exception.code, 0)
+        self.assertIn("VERIFICATION_REFUSED", err.getvalue())
+
+        sourced = self._json(
+            "scaffold",
+            "Sourced Cli",
+            "--type",
+            "concept",
+            "--desc",
+            "d",
+            "--sources",
+            "raw/karpathy-llm-wiki-gist.md",
+        )
+        verified = self._json("verify", sourced["cid"], "--actor", "agent:claude")
+        self.assertEqual(verified["trust_tier"], "machine-confirmed")
+        self.assertEqual(verified["actor"], "agent:claude")
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad_ctx:
+            build_parser().parse_args(["verify", sourced["cid"], "--actor", "human:alice"])
+        self.assertEqual(bad_ctx.exception.code, EXIT_USAGE)
+
+    def test_cli_install_skill_coexists_with_vault_shims(self):
+        """§7.6: cadabby install --skill adds cadabby-wiki alongside librarian/technician without disturbing them."""
+        vault = self.vault_root.parent / "coexist-vault"
+        cmd_init(DummyArgs(vault=str(vault), name="coexist-vault", obsidian=False))
+
+        from cadabby.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["install", "--skill", "--vault", str(vault)])
+        self.assertEqual(ctx.exception.code, 0, out.getvalue())
+
+        self.assertTrue((vault / ".agents" / "skills" / "librarian" / "SKILL.md").exists())
+        self.assertTrue((vault / ".agents" / "skills" / "technician" / "SKILL.md").exists())
+        self.assertTrue((vault / ".agents" / "skills" / "cadabby-wiki" / "SKILL.md").exists())
+        self.assertTrue((vault / ".agents" / "skills" / "cadabby-wiki" / "references" / "librarian.md").exists())
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx_un:
+                main(["install", "--skill", "--uninstall", "--vault", str(vault)])
+        self.assertEqual(ctx_un.exception.code, 0)
+        self.assertFalse((vault / ".agents" / "skills" / "cadabby-wiki").exists())
+        self.assertTrue((vault / ".agents" / "skills" / "librarian" / "SKILL.md").exists())
 
 
 class TestSimulationRemediations(unittest.TestCase):

@@ -11,13 +11,17 @@ from cadabby.installer import (
     _is_cadabby_entry,
     default_antigravity_path,
     default_claude_path,
+    default_skill_path,
+    get_assets_dir,
     install_antigravity,
     install_claude,
+    install_skill,
     make_mcp_server_entry,
     mcp_launch_argv,
     run_install,
     uninstall_antigravity,
     uninstall_claude,
+    uninstall_skill,
 )
 from tests.helpers import temp_dir  # importing helpers also scrubs CADABBY_VAULT (T1)
 
@@ -433,6 +437,77 @@ class TestInstaller(unittest.TestCase):
         self.assertIsNone(_entry_vault({"args": 123}))
         self.assertIsNone(_entry_vault({"args": None}))
         self.assertEqual(_entry_vault({"args": ["--vault", "/tmp/v"]}), "/tmp/v")
+
+    def test_skill_install_idempotency_and_uninstall(self):
+        """§7.6, §10 C22: --skill assembles cadabby-wiki from canonical assets cleanly and safely."""
+        vault = self.root / "skill-vault"
+        vault.mkdir(parents=True, exist_ok=True)
+        (vault / ".cadabby.json").write_text('{"vault_name": "skill-vault"}\n', "utf-8")
+
+        # Default paths
+        self.assertEqual(default_skill_path(None), Path.home() / ".agents" / "skills" / "cadabby-wiki")
+        self.assertEqual(default_skill_path(vault, is_global=True), Path.home() / ".agents" / "skills" / "cadabby-wiki")
+        self.assertEqual(default_skill_path(vault, is_global=False), vault.resolve() / ".agents" / "skills" / "cadabby-wiki")
+
+        skill_dest = self.root / "standalone" / "cadabby-wiki"
+
+        # 1. Dry-run writes nothing
+        ok, msg = install_skill(dest_path=skill_dest, dry_run=True)
+        self.assertTrue(ok, msg)
+        self.assertIn("[dry-run]", msg)
+        self.assertFalse(skill_dest.exists())
+
+        # 2. Install assembles SKILL.md and references/ byte-for-byte from assets/
+        ok, msg = install_skill(dest_path=skill_dest)
+        self.assertTrue(ok, msg)
+        assets = get_assets_dir()
+        expected = {
+            "SKILL.md": assets / "plugins" / "cadabby" / "skills" / "cadabby-wiki" / "SKILL.md",
+            "references/AGENTS.md": assets / "vault" / "AGENTS.md",
+            "references/STYLE.md": assets / "vault" / "STYLE.md",
+            "references/librarian.md": assets / "skills" / "librarian" / "SKILL.md",
+            "references/technician.md": assets / "skills" / "technician" / "SKILL.md",
+        }
+        for rel, src in expected.items():
+            self.assertEqual((skill_dest / rel).read_bytes(), src.read_bytes(), f"{rel} drifted")
+
+        # 3. Second install is an idempotent no-op
+        ok, msg = install_skill(dest_path=skill_dest)
+        self.assertTrue(ok, msg)
+        self.assertIn("unchanged", msg)
+
+        # 4. Uninstall removes the bundle cleanly
+        ok, msg = uninstall_skill(dest_path=skill_dest)
+        self.assertTrue(ok, msg)
+        self.assertFalse(skill_dest.exists())
+
+        # 5. Never replaces or deletes a foreign directory or other skill, even with --force
+        other_skill = self.root / "other-skill"
+        other_skill.mkdir()
+        (other_skill / "SKILL.md").write_text("---\nname: other-skill\n---\nKeep me.\n", "utf-8")
+        for attempt in (
+            lambda: install_skill(dest_path=other_skill, force=True),
+            lambda: uninstall_skill(dest_path=other_skill),
+        ):
+            ok, msg = attempt()
+            self.assertFalse(ok, msg)
+            self.assertIn("not a Cadabby skill directory", msg)
+            self.assertTrue((other_skill / "SKILL.md").exists())
+
+        # 6. Refuses a target inside a vault's cognitive domain folder
+        domain_target = vault / "wiki" / "cadabby-wiki"
+        ok_dom, msg_dom = install_skill(dest_path=domain_target, vault_path=vault)
+        self.assertFalse(ok_dom)
+        self.assertIn("cognitive domain", msg_dom)
+        self.assertFalse(domain_target.exists())
+
+        # 7. Workspace install co-exists inside <vault>/.agents/skills/cadabby-wiki
+        ret = run_install(skill=True, vault_path=vault, is_global=False)
+        self.assertEqual(ret, 0)
+        self.assertTrue((vault / ".agents" / "skills" / "cadabby-wiki" / "SKILL.md").exists())
+        ret_un = run_install(skill=True, vault_path=vault, is_global=False, uninstall=True)
+        self.assertEqual(ret_un, 0)
+        self.assertFalse((vault / ".agents" / "skills" / "cadabby-wiki").exists())
 
 
 if __name__ == "__main__":
