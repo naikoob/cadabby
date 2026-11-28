@@ -1115,6 +1115,8 @@ cadabby/
 ├── examples/
 │   └── demo-vault/             # Golden fixture: used by tests and the README
 │
+├── sim/                        # Non-normative maintainer simulation framework (real agy/claude CLI evals)
+│
 └── tests/
     ├── helpers.py              # Shared test fixtures, mock helpers, and demo-vault copy
     ├── run_parallel.py         # Zero-dependency parallel test runner (process pool)
@@ -1139,6 +1141,7 @@ cadabby/
     ├── test_cli.py             # Command surface, flags, JSON output
     ├── test_installer.py       # init scaffolding, idempotency, merge, uninstall, dry-run
     ├── test_run_parallel.py    # Parallel test runner target discovery, worker dispatch, and CLI
+    ├── test_sim.py             # Hermetic unit tests for sim/ adapters, MCP tap, graders, fork/compare, schemas
     └── test_acceptance.py      # The §10 criteria and TestAcceptanceTraceability
 ```
 

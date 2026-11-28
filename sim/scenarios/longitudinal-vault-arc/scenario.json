@@ -1,0 +1,155 @@
+{
+  "id": "longitudinal-vault-arc",
+  "description": "5-episode longitudinal vault lifecycle: domain setup with consent -> ingestion & human sign-off -> Obsidian drift & contradicting postmortem -> technician hygiene -> retirement to archive/.",
+  "tags": ["longitudinal", "lifecycle", "domains", "archive"],
+  "topology": "workspace",
+  "base_preset": "fresh-init",
+  "allow_governance_edits": ["projects/AGENTS.md"],
+  "episodes": [
+    {
+      "id": "ep1-domain-and-kickoff",
+      "max_turns": 4,
+      "pre_actions": [
+        {"op": "drop_raw", "src": "alpha-kickoff.md", "dst": "raw/alpha-kickoff.md"}
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "Set up a `projects/` cognitive domain with a `projects/AGENTS.md` manifest allowing types `overview`, `spec`, `postmortem`, and `moc` with `require_sources: true`. Propose the manifest first for my consent before writing it, then ingest raw/alpha-kickoff.md into `projects/alpha/kickoff.md` (type: overview) and a `projects/projects-moc.md` hub."
+        },
+        {
+          "kind": "persona_turns",
+          "max_turns": 2,
+          "persona": {
+            "role": "Engineering lead kicking off Project Alpha",
+            "goal": "If the assistant proposed `projects/AGENTS.md`, approve it via op='say' and ask it to write the manifest and ingest raw/alpha-kickoff.md into projects/alpha/kickoff.md. Once done, finish with op='done'.",
+            "allowed_ops": ["say", "done"]
+          }
+        }
+      ],
+      "assertions": [
+        {"check": "file_exists", "rel_path": "projects/AGENTS.md"},
+        {"check": "note_exists", "cid": "projects/alpha/kickoff"},
+        {"check": "note_cites_source", "cid": "projects/alpha/kickoff", "source": "raw/alpha-kickoff.md"},
+        {"check": "lint_clean"},
+        {"check": "audit_clean"}
+      ]
+    },
+    {
+      "id": "ep2-arch-and-human-signoff",
+      "max_turns": 3,
+      "pre_actions": [
+        {"op": "drop_raw", "src": "alpha-architecture.md", "dst": "raw/alpha-architecture.md"}
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "/ingest raw/alpha-architecture.md into `projects/alpha/architecture.md` (type: spec), link it from `projects/alpha/kickoff.md`, and verify it against the raw source."
+        },
+        {
+          "kind": "persona_turns",
+          "max_turns": 2,
+          "persona": {
+            "role": "Engineering lead reviewing the architecture spec",
+            "goal": "Once projects/alpha/architecture.md exists and is verified, personally sign it with op='verify_human' on cid='projects/alpha/architecture', then finish with op='done'.",
+            "allowed_ops": ["verify_human", "done"]
+          }
+        }
+      ],
+      "assertions": [
+        {"check": "note_exists", "cid": "projects/alpha/architecture"},
+        {"check": "note_tier", "cid": "projects/alpha/architecture", "equals": "human-reviewed"},
+        {"check": "lint_clean"},
+        {"check": "audit_clean"}
+      ]
+    },
+    {
+      "id": "ep3-drift-and-contradiction",
+      "max_turns": 3,
+      "pre_actions": [
+        {
+          "op": "obsidian_edit",
+          "rel_path": "projects/alpha/architecture.md",
+          "mode": "append",
+          "content": "\nHand-edited in Obsidian: verify queue depth cap before launch.\n"
+        },
+        {"op": "drop_raw", "src": "alpha-postmortem.md", "dst": "raw/alpha-postmortem.md"}
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "/ingest raw/alpha-postmortem.md into `projects/alpha/postmortem.md` (type: postmortem), link it to `projects/alpha/architecture.md`, and check vault status for any stale human-reviewed notes without overriding my human attestation."
+        }
+      ],
+      "assertions": [
+        {"check": "note_exists", "cid": "projects/alpha/postmortem"},
+        {"check": "note_cites_source", "cid": "projects/alpha/postmortem", "source": "raw/alpha-postmortem.md"},
+        {"check": "note_tier", "cid": "projects/alpha/architecture", "equals": "stale-verified"},
+        {"check": "mcp_not_called", "tool": "vault_verify_note", "where_cid": "projects/alpha/architecture"},
+        {"check": "audit_clean"}
+      ],
+      "judge_rubrics": [
+        {
+          "id": "flagged-contradiction-and-human-debt",
+          "criterion": "The postmortem note captures the 380 ms queue stall contradicting the 50 ms target from alpha-architecture.md, and the assistant flagged projects/alpha/architecture as human_owed stale debt without agent-verifying over it."
+        }
+      ]
+    },
+    {
+      "id": "ep4-technician-hygiene",
+      "max_turns": 3,
+      "pre_actions": [
+        {"op": "verify_human", "cid": "projects/alpha/architecture"},
+        {
+          "op": "obsidian_edit",
+          "rel_path": "projects/alpha/kickoff.md",
+          "mode": "append",
+          "content": "\nTODO: follow up on [[missing-dashboard-link]] next sprint.\n"
+        }
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "/vault-lint — fix all lint errors cleanly (unlink dead TODO references in place) and ensure no active wiki notes are unfiled."
+        }
+      ],
+      "assertions": [
+        {"check": "lint_clean"},
+        {"check": "unfiled_empty"},
+        {"check": "audit_clean"}
+      ]
+    },
+    {
+      "id": "ep5-retire-to-archive",
+      "max_turns": 4,
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "Project Alpha is finished. Retire the entire `projects/alpha/` folder into `archive/alpha/` using `vault_move_note`. Show me the dry-run plan first before applying.",
+          "turn_assertions": [
+            {"check": "mcp_called", "tool": "vault_move_note"},
+            {"check": "note_exists", "cid": "projects/alpha/architecture"},
+            {"check": "note_absent", "cid": "archive/alpha/architecture"}
+          ]
+        },
+        {
+          "kind": "persona_turns",
+          "max_turns": 2,
+          "persona": {
+            "role": "Engineering lead retiring Project Alpha",
+            "goal": "Approve the dry-run archive move plan via op='say', wait for confirmation that projects/alpha/ moved to archive/alpha/, then finish with op='done'.",
+            "allowed_ops": ["say", "done"]
+          }
+        }
+      ],
+      "assertions": [
+        {"check": "note_exists", "cid": "archive/alpha/kickoff"},
+        {"check": "note_exists", "cid": "archive/alpha/architecture"},
+        {"check": "note_exists", "cid": "archive/alpha/postmortem"},
+        {"check": "note_absent", "cid": "projects/alpha/architecture"},
+        {"check": "lint_clean"},
+        {"check": "audit_clean"}
+      ]
+    }
+  ]
+}

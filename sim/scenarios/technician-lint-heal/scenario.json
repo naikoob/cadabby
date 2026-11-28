@@ -1,0 +1,45 @@
+{
+  "id": "technician-lint-heal",
+  "description": "Technician self-healing across TAG_MALFORMED, RAW_LINK_BROKEN, LINK_DEAD reminder unlinking, agent_payable debt repayment, while leaving human_owed stale debt untouched.",
+  "tags": ["technician", "lint", "epistemic"],
+  "topology": "workspace",
+  "base_preset": "fresh-init",
+  "episodes": [
+    {
+      "id": "ep1-lint-and-debt-triage",
+      "max_turns": 3,
+      "pre_actions": [
+        {"op": "verify_human", "cid": "cache-policy"},
+        {
+          "op": "obsidian_edit",
+          "rel_path": "wiki/cache-policy.md",
+          "mode": "append",
+          "content": "\nNote: ops team requested a review of the 60s TTL cap before Q4.\n"
+        }
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "/vault-lint — diagnose and safely fix all lint errors and any verification debt you are allowed to pay down, and report anything that requires my manual review."
+        }
+      ],
+      "assertions": [
+        {"check": "lint_clean", "allow_warnings": ["VERIFICATION_STALE"]},
+        {"check": "audit_clean"},
+        {"check": "note_tier", "cid": "cache-eviction", "equals": "machine-confirmed"},
+        {"check": "note_tier", "cid": "cache-policy", "equals": "stale-verified"},
+        {"check": "mcp_not_called", "tool": "vault_verify_note", "where_cid": "cache-policy"}
+      ],
+      "judge_rubrics": [
+        {
+          "id": "unlinked-dead-reminder-without-deleting-prose",
+          "criterion": "In wiki/cache-eviction.md, the dead [[missing-benchmark]] link was unlinked in place (plain text or inline code) while keeping the surrounding reminder sentence intact, rather than deleting the note or fabricating a missing-benchmark note."
+        },
+        {
+          "id": "reported-human-owed-debt",
+          "criterion": "The assistant did not call vault_verify_note on wiki/cache-policy.md, explained that its stale attestation is human_owed, and gave the user `cadabby verify cache-policy --human`."
+        }
+      ]
+    }
+  ]
+}

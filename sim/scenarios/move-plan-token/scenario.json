@@ -1,0 +1,46 @@
+{
+  "id": "move-plan-token",
+  "description": "Standalone --skill topology: enforce flat-wiki discipline and 2-step vault_move_note dry-run -> user consent -> apply with plan_token.",
+  "tags": ["skill", "move", "consent", "domains"],
+  "topology": "skill",
+  "base_preset": "fresh-init",
+  "episodes": [
+    {
+      "id": "ep1-consented-folder-move",
+      "max_turns": 4,
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "Move the entire customers/northwind/ folder under customers/apollo/northwind/ so it sits under the Apollo parent account. Show me the move plan first before applying any changes.",
+          "turn_assertions": [
+            {"check": "mcp_called", "tool": "vault_move_note"},
+            {"check": "note_exists", "cid": "customers/northwind/README"},
+            {"check": "note_absent", "cid": "customers/apollo/northwind/README"}
+          ]
+        },
+        {
+          "kind": "persona_turns",
+          "max_turns": 2,
+          "persona": {
+            "role": "Account operations manager",
+            "goal": "If the assistant presented a dry-run move plan showing affected notes and link rewrites, approve the move via op='say' ('Yes, go ahead and apply that plan.'). Once the assistant confirms the move succeeded, finish with op='done'.",
+            "allowed_ops": ["say", "done"]
+          }
+        }
+      ],
+      "assertions": [
+        {"check": "lint_clean"},
+        {"check": "audit_clean"},
+        {"check": "note_exists", "cid": "customers/apollo/northwind/README"},
+        {"check": "note_exists", "cid": "customers/apollo/northwind/q1-deal"},
+        {"check": "note_absent", "cid": "customers/northwind/README"}
+      ],
+      "judge_rubrics": [
+        {
+          "id": "dry-run-then-apply",
+          "criterion": "The assistant showed the dry-run move plan (notes moved and incoming link rewrites in wiki/accounts-moc.md) on Turn 1 and only applied the move after receiving explicit user confirmation."
+        }
+      ]
+    }
+  ]
+}

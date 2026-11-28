@@ -44,6 +44,7 @@ Each rule is cheap to break and hard to see once broken.
 | `init` / `install` and file ownership | `installer.py` | §7.6, `test_installer.py` |
 | A module's imports, layering, or a function's size | that module | §9, §9.1, `test_architecture.py` |
 | Anything shipped into a user's vault | `src/cadabby/assets/` | §7.1, §7.5, `test_templates.py` |
+| Agent harness simulations (`agy` / `claude` evals) | `sim/` | `sim/README.md`, `test_sim.py` |
 
 The full file tree is §9, and `TestSpecRepositoryTree` keeps it true.
 
@@ -56,10 +57,11 @@ python3 tests/run_parallel.py                               # full suite, parall
 python3 tests/run_parallel.py test_cache                    # filter by module
 PYTHONPATH=src python3 -m unittest tests.test_acceptance.TestAcceptanceTraceability  # one class or method
 
-uvx ruff check src/                                         # must be clean; CI runs it
+uvx ruff check src/ sim/                                    # must be clean; CI runs it
 uvx mypy                                                    # strict, configured in pyproject.toml
 
 PYTHONPATH=src python3 -m cadabby status --vault examples/demo-vault   # CLI without installing
+PYTHONPATH=src:. python3 -m sim validate                    # validate agent simulation scenarios
 uv build                                                    # verify the wheel builds
 ```
 

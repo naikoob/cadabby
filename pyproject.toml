@@ -46,7 +46,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "BLE"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src/cadabby"]
+files = ["src/cadabby", "sim"]
 strict = true
 # Turning these on is the follow-up to the port/row mismatch in §9.1: the
 # `Any` leaks they flag are concentrated in the sqlite3.Row boundary, and

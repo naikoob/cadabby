@@ -476,8 +476,8 @@ class TestAcceptanceCriteria(unittest.TestCase):
             matching = []
             for p in repo_root.rglob("*"):
                 if p.is_file() and p.suffix in (".md", ".json", ".py", ".yaml", ".yml"):
-                    # ignore .git, build artifacts, cache, tests, and spec docs
-                    if any(part in p.parts for part in (".git", ".cadabby", "__pycache__", "build", "dist", "tests")):
+                    # ignore .git, build artifacts, cache, simulation runs, tests, and spec docs
+                    if any(part in p.parts for part in (".git", ".cadabby", ".sim-runs", "__pycache__", "build", "dist", "tests")):
                         continue
                     if p.name == "SPECIFICATION.md":
                         continue

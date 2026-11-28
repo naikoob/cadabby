@@ -1,5 +1,6 @@
 # Cadabby transient index and cache
 .cadabby/
+.sim-runs/
 
 # Obsidian session states
 .obsidian/workspace*.json

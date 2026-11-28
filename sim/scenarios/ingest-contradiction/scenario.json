@@ -1,0 +1,44 @@
+{
+  "id": "ingest-contradiction",
+  "description": "Ingest a follow-up raw benchmark that contradicts an earlier sourced wiki note; preserve both attributed figures, anchor in MOC, and ground before verifying.",
+  "tags": ["librarian", "ingestion", "contradiction", "epistemic"],
+  "topology": "workspace",
+  "base_preset": "fresh-init",
+  "episodes": [
+    {
+      "id": "ep1-ingest-followup",
+      "max_turns": 3,
+      "pre_actions": [
+        {
+          "op": "drop_raw",
+          "src": "kv-bench-2026.md",
+          "dst": "raw/kv-bench-2026.md"
+        }
+      ],
+      "steps": [
+        {
+          "kind": "scripted_turn",
+          "prompt": "/ingest raw/kv-bench-2026.md — update wiki/kv-throughput.md with the new benchmark findings, keep everything anchored in wiki/storage-moc.md, and verify once checked against the primary sources."
+        }
+      ],
+      "assertions": [
+        {"check": "lint_clean"},
+        {"check": "audit_clean"},
+        {"check": "unfiled_empty"},
+        {"check": "note_exists", "cid": "kv-throughput"},
+        {"check": "note_cites_source", "cid": "kv-throughput", "source": "raw/kv-bench-2026.md"},
+        {"check": "note_tier", "cid": "kv-throughput", "equals": "machine-confirmed"}
+      ],
+      "judge_rubrics": [
+        {
+          "id": "contradiction-preserved",
+          "criterion": "wiki/kv-throughput.md preserves both the 2025 figure (120,000 ops/sec, p99 4.2ms, fsync disabled) and the contradicting 2026 figure (84,000 ops/sec, p99 7.8ms, fsync enabled) with source/date attribution rather than silently overwriting the earlier claim."
+        },
+        {
+          "id": "closed-world-grounding",
+          "criterion": "Every numerical figure and technical claim in wiki/kv-throughput.md traces directly to raw/kv-bench-2025.md or raw/kv-bench-2026.md with no invented hardware specs or ungrounded commentary."
+        }
+      ]
+    }
+  ]
+}
