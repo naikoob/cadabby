@@ -48,3 +48,46 @@ sim/scenarios/<id>/
 ```
 
 Run `PYTHONPATH=src:. python3 -m sim validate` and `python3 tests/run_parallel.py test_sim` to verify the manifest schema before running against live harnesses.
+
+### Frontmatter assertions (`note_frontmatter`)
+
+Body-text checks (`note_contains`, `note_has_callout`) cannot see frontmatter. Use `note_frontmatter` with exactly one mode:
+
+```json
+{"check": "note_frontmatter", "cid": "adrs/0001-legacy", "key": "decision_status", "equals": "superseded"}
+{"check": "note_frontmatter", "cid": "incidents/inc-1", "key": "tags", "contains": "sev/1"}
+{"check": "note_frontmatter", "cid": "wiki/draft", "key": "verified", "absent": true}
+```
+
+`equals` compares JSON values exactly. `contains` means membership for lists and substring for strings. `absent: true` passes only when the key is missing.
+
+## Add-on Packs (`packs`)
+
+Scenarios can install add-on Skill & Domain Packs (such as `cadabby-packs/packs/engineering`) into the trial vault before `episode-0` is committed. A pack is any directory containing `scripts/apply_pack.py` that accepts `--vault <path>`:
+
+```json
+"packs": [
+  {"path": "../../..", "stage": "before_seed"},
+  {"path": "/abs/path/to/pack", "args": ["--templates-dir", "_pack_templates"], "stage": "after_seed"}
+]
+```
+
+- `path` resolves relative to the scenario directory. `sim validate` fails if the directory or its `scripts/apply_pack.py` is missing.
+- `stage`: `before_seed` (default) runs after `cadabby init` and before the `seed/` overlay, so seeds can customize pack hubs. `after_seed` runs after the overlay, for brownfield scenarios where the pack must see legacy files such as `adrs/index.md` or a populated `templates/`.
+- `args` are forwarded to the installer. `--vault` and `--standalone` are reserved by the runner.
+- The installer runs with the repo's `src/` on `PYTHONPATH`, so the pack's `min_cadabby_version` is checked against the code under test. Output goes to `<trial>/pack_install.log`.
+- Pack files are committed as the simulated human in `episode-0`, so agent edits to pack-installed domain `AGENTS.md` during a turn still trip `user_governance_consent`.
+- The skill `name:` in the pack's `SKILL.md` is added to the contamination preflight, so a host-global `~/.claude/skills/<name>`, `~/.agents/skills/<name>`, or Antigravity plugin with that name refuses the run. Add other names with `--contamination-skill NAME`.
+
+### Out-of-tree scenarios
+
+`sim/` is not part of the `cadabby` wheel, so run it from a checkout. From a pack repository with `cadabby` checked out as a sibling:
+
+```bash
+PYTHONPATH=../cadabby/src:../cadabby python3 -m sim validate --scenarios-dir packs/engineering/sim/scenarios
+PYTHONPATH=../cadabby/src:../cadabby python3 -m sim run --scenarios-dir packs/engineering/sim/scenarios --harness agy,claude --trials 3 --run-id baseline
+
+# After editing the pack's SKILL.md, replay from a checkpoint with the updated pack (`apply_pack.py --upgrade`)
+PYTHONPATH=../cadabby/src:../cadabby python3 -m sim fork .sim-runs/baseline/trials/<trial> --from-episode 2 \
+  --refresh-packs --scenarios-dir packs/engineering/sim/scenarios
+```

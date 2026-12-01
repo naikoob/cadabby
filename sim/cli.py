@@ -11,11 +11,14 @@ from pathlib import Path
 from sim.preflight import run_preflight
 from sim.report import compare_runs, format_comparison_markdown, write_run_artifacts
 from sim.runner import ForkSpec, MatrixRequest, TrialConfig, run_matrix, run_trial
-from sim.schema import ScenarioSpec, ScenarioValidationError, default_scenarios_root, discover_scenarios
+from sim.schema import PackSpec, ScenarioSpec, ScenarioValidationError, default_scenarios_root, discover_scenarios
 
 
 def _default_runs_dir() -> Path:
     return Path(__file__).resolve().parent.parent / ".sim-runs"
+
+
+_CONTAMINATION_HELP = "Extra skill/plugin name to check for host-global installs (repeatable; scenario pack skills are added automatically)"
 
 
 def _select_scenarios(
@@ -37,6 +40,17 @@ def _select_scenarios(
     return selected
 
 
+def _pack_label(pack: PackSpec) -> str:
+    return pack.skill_name or pack.path.name
+
+
+def _contamination_skill_names(scenarios: list[ScenarioSpec], extra: list[str] | None) -> tuple[str, ...]:
+    """Pack skill names from the selected scenarios plus any `--contamination-skill` flags."""
+    names = [p.skill_name for s in scenarios for p in s.packs if p.skill_name]
+    names.extend(extra or [])
+    return tuple(dict.fromkeys(names))
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     scenarios = _select_scenarios(Path(args.scenarios_dir) if args.scenarios_dir else None, [], args.tag)
     if args.json:
@@ -46,6 +60,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 "topology": s.topology,
                 "episodes": len(s.episodes),
                 "tags": list(s.tags),
+                "packs": [_pack_label(p) for p in s.packs],
                 "description": s.description,
             }
             for s in scenarios
@@ -56,7 +71,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
     for s in scenarios:
         ep_word = "episode" if len(s.episodes) == 1 else "episodes"
         tags_str = ", ".join(s.tags)
-        print(f"{s.id:26s} [{s.topology:10s}] ({len(s.episodes)} {ep_word}) tags=[{tags_str}] -- {s.description}")
+        packs_str = f" packs=[{', '.join(_pack_label(p) for p in s.packs)}]" if s.packs else ""
+        print(f"{s.id:26s} [{s.topology:10s}] ({len(s.episodes)} {ep_word}) tags=[{tags_str}]{packs_str} -- {s.description}")
     return 0
 
 
@@ -71,7 +87,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     print(f"Validated {len(scenarios)} scenario(s) under {root}: {[s.id for s in scenarios]}")
     if args.harnesses:
         harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
-        report = run_preflight(harnesses)
+        report = run_preflight(harnesses, extra_skill_names=_contamination_skill_names(scenarios, args.contamination_skill))
         for name, bin_path in report.binaries.items():
             print(f"  harness {name}: {bin_path or 'MISSING'}")
         for finding in report.contaminations:
@@ -85,7 +101,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     harnesses = tuple(h.strip() for h in args.harness.split(",") if h.strip())
     models = tuple(m.strip() for m in args.model.split(",") if m.strip()) if args.model else (None,)
 
-    report = run_preflight(harnesses)
+    # Select first so scenario packs' skill names reach the contamination preflight.
+    scenarios = _select_scenarios(Path(args.scenarios_dir) if args.scenarios_dir else None, args.scenarios, args.tag)
+    if not scenarios:
+        print("No scenarios matched the given filters.", file=sys.stderr)
+        return 2
+
+    report = run_preflight(harnesses, extra_skill_names=_contamination_skill_names(scenarios, args.contamination_skill))
     if report.missing_binaries:
         print(f"Missing harness binary on PATH: {report.missing_binaries}", file=sys.stderr)
         return 2
@@ -94,11 +116,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for c in report.contaminations:
             print(f"  - [{c.harness}] {c.location}: {c.detail}", file=sys.stderr)
         print("Uninstall global registrations or pass --allow-global-contamination to override.", file=sys.stderr)
-        return 2
-
-    scenarios = _select_scenarios(Path(args.scenarios_dir) if args.scenarios_dir else None, args.scenarios, args.tag)
-    if not scenarios:
-        print("No scenarios matched the given filters.", file=sys.stderr)
         return 2
 
     run_id = args.run_id or time.strftime("run-%Y%m%d-%H%M%S", time.gmtime())
@@ -155,7 +172,7 @@ def _cmd_fork(args: argparse.Namespace) -> int:
     scenarios = _select_scenarios(Path(args.scenarios_dir) if args.scenarios_dir else None, [scenario_id], None)
     scenario = scenarios[0]
 
-    report = run_preflight([args.harness])
+    report = run_preflight([args.harness], extra_skill_names=_contamination_skill_names([scenario], args.contamination_skill))
     if not report.is_ready(allow_global_contamination=args.allow_global_contamination):
         print("Preflight failed for fork run (missing binary or global contamination).", file=sys.stderr)
         return 2
@@ -180,6 +197,7 @@ def _cmd_fork(args: argparse.Namespace) -> int:
         source_vault=source_vault,
         from_episode=args.from_episode,
         refresh_shims=args.refresh_shims,
+        refresh_packs=args.refresh_packs,
     )
     res = run_trial(scenario, cfg, run_dir / "trials" / f"{scenario.id}__{args.harness}__fork", fork_spec=fork_spec)
     summary = write_run_artifacts(run_dir, run_id, [res])
@@ -211,6 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--scenarios-dir", default=None)
     p_val.add_argument("--harnesses", default=None, help="Comma-separated harnesses to preflight (e.g. agy,claude)")
     p_val.add_argument("--allow-global-contamination", action="store_true")
+    p_val.add_argument("--contamination-skill", action="append", default=None, metavar="NAME", help=_CONTAMINATION_HELP)
     p_val.set_defaults(func=_cmd_validate)
 
     p_run = sub.add_parser("run", help="Run targeted or longitudinal simulation scenarios")
@@ -230,6 +249,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-sandbox", action="store_true")
     p_run.add_argument("--keep-vaults", action="store_true")
     p_run.add_argument("--allow-global-contamination", action="store_true")
+    p_run.add_argument("--contamination-skill", action="append", default=None, metavar="NAME", help=_CONTAMINATION_HELP)
     p_run.set_defaults(func=_cmd_run)
 
     p_fork = sub.add_parser("fork", help="Fork and replay a longitudinal run from an episode checkpoint")
@@ -243,10 +263,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_fork.add_argument("--output-dir", default=None)
     p_fork.add_argument("--run-id", default=None)
     p_fork.add_argument("--refresh-shims", action="store_true", help="Run cadabby install before replaying checkpoint")
+    p_fork.add_argument(
+        "--refresh-packs",
+        action="store_true",
+        help="Re-apply the scenario's packs with apply_pack.py --upgrade before replaying (e.g. after editing SKILL.md)",
+    )
     p_fork.add_argument("--no-judge", action="store_true")
     p_fork.add_argument("--always-judge", action="store_true")
     p_fork.add_argument("--no-sandbox", action="store_true")
     p_fork.add_argument("--allow-global-contamination", action="store_true")
+    p_fork.add_argument("--contamination-skill", action="append", default=None, metavar="NAME", help=_CONTAMINATION_HELP)
     p_fork.set_defaults(func=_cmd_fork)
 
     p_cmp = sub.add_parser("compare", help="Compare two simulation run directories side-by-side")

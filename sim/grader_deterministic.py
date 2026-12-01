@@ -620,6 +620,24 @@ def evaluate_assertion(
             detail=f"File {rel} exists" if exists else f"Expected file {rel} is missing",
         )
 
+    if check == "note_frontmatter":
+        note = _load_note_safe(vault, str(p["cid"]))
+        key = str(p["key"])
+        if note is None:
+            return CheckResult(id=check_id, passed=False, detail=f"Note {p['cid']!r} not found")
+        present = key in note.frontmatter
+        fm_val = note.frontmatter.get(key)
+        if "absent" in p:
+            ok, want = not present, "absent"
+        elif "equals" in p:
+            ok, want = present and fm_val == p["equals"], f"== {p['equals']!r}"
+        else:
+            needle = str(p["contains"])
+            ok = present and (needle in fm_val if isinstance(fm_val, list) else isinstance(fm_val, str) and needle in fm_val)
+            want = f"contains {needle!r}"
+        shown = repr(fm_val) if present else "<missing>"
+        return CheckResult(id=check_id, passed=ok, detail=f"{note.cid} {key}={shown} (expected {want})")
+
     return CheckResult(id=check_id, passed=False, detail=f"Unknown assertion check {check!r}")
 
 

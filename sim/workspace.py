@@ -35,7 +35,7 @@ from cadabby.installer import (
 )
 from cadabby.vault import Vault
 from sim.pty_human import default_human_actor
-from sim.schema import ScenarioSpec
+from sim.schema import PackSpec, ScenarioSpec
 
 HUMAN_GIT_NAME = "Simulated Human"
 HUMAN_GIT_EMAIL = "sim-human@cadabby.local"
@@ -286,7 +286,9 @@ class TrialWorkspace:
                 force=False,
             )
 
+        self._apply_packs(scenario, stage="before_seed")
         _overlay_directory(scenario.scenario_dir / "seed", self.vault_dir)
+        self._apply_packs(scenario, stage="after_seed")
         _register_human_identity(self.vault_dir)
 
         if scenario.topology == "skill":
@@ -311,14 +313,61 @@ class TrialWorkspace:
 
         self._init_git_and_tag_zero()
 
+    def _apply_packs(self, scenario: ScenarioSpec, *, stage: str) -> None:
+        for pack in scenario.packs:
+            if pack.stage == stage:
+                self._apply_pack(pack)
+
+    def _apply_pack(self, pack: PackSpec, *, upgrade: bool = False) -> None:
+        """Run a pack's `scripts/apply_pack.py` against the trial vault.
+
+        The trial's repo `src/` leads `PYTHONPATH`, so the pack's
+        `min_cadabby_version` check runs against the code under test.
+        """
+        script = pack.path / "scripts" / "apply_pack.py"
+        argv = [sys.executable, str(script), "--vault", str(self.vault_dir), *pack.args]
+        if upgrade and "--upgrade" not in pack.args:
+            argv.append("--upgrade")
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join([str(self.repo_root / "src"), *([existing_pp] if existing_pp else [])])
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(self.vault_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"apply_pack timed out for {pack.path}") from exc
+        self.trial_dir.mkdir(parents=True, exist_ok=True)
+        with (self.trial_dir / "pack_install.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"$ {' '.join(argv)}\n[exit {proc.returncode}]\n{proc.stdout}{proc.stderr}\n")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"apply_pack failed for {pack.path} (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[:800]}"
+            )
+
     def fork_from_vault(
         self,
         source_vault: Path,
         from_tag: str,
         *,
         refresh_shims: bool = False,
+        refresh_packs: tuple[PackSpec, ...] = (),
     ) -> None:
-        """Clone an existing simulation vault at Git tag `from_tag` for checkpoint replay."""
+        """Clone an existing simulation vault at Git tag `from_tag` for checkpoint replay.
+
+        `refresh_packs` re-applies each pack with `--upgrade`, which rewrites only
+        unmodified pack-managed files (skills, references, domain manifests,
+        templates), so an edited `SKILL.md` can be replayed against a checkpoint
+        without touching the notes earlier episodes produced.
+        """
         clone_res = _git(["clone", "--quiet", str(source_vault.resolve()), str(self.vault_dir)], self.trial_dir)
         if clone_res.returncode != 0:
             raise RuntimeError(f"git clone failed from {source_vault}: {clone_res.stderr}")
@@ -339,6 +388,10 @@ class TrialWorkspace:
         _wire_mcp_configs(self.vault_dir, self.shim_path)
         if refresh_shims:
             self.commit_all(f"sim: refresh shims at {from_tag}", as_human=True)
+        if refresh_packs:
+            for pack in refresh_packs:
+                self._apply_pack(pack, upgrade=True)
+            self.commit_all(f"sim: refresh packs at {from_tag}", as_human=True)
 
         vault = Vault(self.vault_dir)
         with VaultCache(vault) as cache:

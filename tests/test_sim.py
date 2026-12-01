@@ -8,6 +8,8 @@ Tier-1 invariant traps, Tier-2 judge parsing, checkpoint `fork`, and `compare`.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import stat
@@ -17,7 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tests.helpers import note_text, temp_dir, write_note
+from tests.helpers import demo_vault, note_text, temp_dir, write_note
 
 from cadabby.audit import run_vault_audit
 from cadabby.vault import Vault
@@ -868,6 +870,283 @@ class TestProvenanceAndProtocolHardening(unittest.TestCase):
         self.assertEqual(written_paths("vault_scaffold_note", scaffold), ["wiki/x.md"])
         self.assertIsNone(written_paths("vault_search", scaffold))
         self.assertIsNone(written_paths("vault_update_note", "not json"))
+
+
+_FAKE_PACK_INSTALLER = '''#!/usr/bin/env python3
+"""Fake add-on pack installer: the scripts/apply_pack.py contract, stdlib only."""
+import json
+import pathlib
+import shutil
+import sys
+
+args = sys.argv[1:]
+vault = pathlib.Path(args[args.index("--vault") + 1])
+pack = pathlib.Path(__file__).resolve().parent.parent
+if (pack / "FAIL").exists():
+    print("boom: simulated installer failure", file=sys.stderr)
+    sys.exit(1)
+hub = vault / "demo" / "README.md"
+log_path = vault / ".pack-runs.json"
+runs = json.loads(log_path.read_text("utf-8")) if log_path.exists() else []
+runs.append({"argv": args, "hub_existed": hub.exists()})
+log_path.write_text(json.dumps(runs), "utf-8")
+hub.parent.mkdir(parents=True, exist_ok=True)
+(vault / "demo" / "AGENTS.md").write_text(
+    "---\\ndomain: demo\\ndescription: \\"Demo pack domain\\"\\nallowed_types:\\n  - moc\\nrequire_sources: false\\n---\\n# Demo\\n",
+    "utf-8",
+)
+if not hub.exists():
+    hub.write_text(
+        "---\\ntype: moc\\ntitle: Pack Hub\\ndescription: Hub shipped by the pack\\nstatus: active\\n---\\n# Pack Hub\\n",
+        "utf-8",
+    )
+skill = vault / ".agents" / "skills" / "demo-pack" / "SKILL.md"
+skill.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(pack / "SKILL.md", skill)
+'''
+
+_SEEDED_HUB = "---\ntype: moc\ntitle: Seeded Hub\ndescription: Hub customized by the seed\nstatus: active\n---\n# Seeded Hub\n"
+
+
+class TestAddonPacks(unittest.TestCase):
+    """Scenario `packs`: schema validation, pre-episode application, fork refresh, preflight, note_frontmatter."""
+
+    def _make_pack(self, root: Path, *, skill_name: str = "demo-pack") -> Path:
+        pack = root / "demo-pack"
+        (pack / "scripts").mkdir(parents=True)
+        (pack / "scripts" / "apply_pack.py").write_text(_FAKE_PACK_INSTALLER, "utf-8")
+        (pack / "SKILL.md").write_text(f"---\nname: {skill_name}\ndescription: Demo pack skill: v1\n---\n# v1\n", "utf-8")
+        return pack
+
+    def _scenario(self, root: Path, packs: list[dict[str, Any]], *, seed_hub: bool = False) -> ScenarioSpec:
+        sc_dir = root / "scenarios" / "pack-scenario"
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        if seed_hub:
+            write_note(sc_dir / "seed", "demo/README.md", _SEEDED_HUB)
+        data = {
+            "id": "pack-scenario",
+            "description": "Scenario exercising an add-on pack",
+            "packs": packs,
+            "episodes": [{"id": "ep1", "steps": [{"kind": "scripted_turn", "prompt": "hello"}]}],
+        }
+        (sc_dir / "scenario.json").write_text(json.dumps(data), "utf-8")
+        return validate_scenario_dict(data, sc_dir)
+
+    def _git_out(self, args: list[str], cwd: Path) -> str:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
+
+    def _runs(self, vault_dir: Path) -> list[dict[str, Any]]:
+        return json.loads((vault_dir / ".pack-runs.json").read_text("utf-8"))
+
+    def test_schema_validates_packs_and_note_frontmatter_params(self) -> None:
+        tmp = temp_dir(self)
+        pack = self._make_pack(tmp)
+        sc = self._scenario(tmp, [{"path": str(pack), "args": ["--templates-dir", "_pack_templates"]}])
+        self.assertEqual(len(sc.packs), 1)
+        self.assertEqual(sc.packs[0].path, pack.resolve())
+        self.assertEqual(sc.packs[0].stage, "before_seed")
+        self.assertEqual(sc.packs[0].args, ("--templates-dir", "_pack_templates"))
+        self.assertEqual(sc.packs[0].skill_name, "demo-pack")
+
+        # Relative paths resolve against the scenario directory.
+        rel = self._scenario(tmp, [{"path": "../../demo-pack", "stage": "after_seed"}])
+        self.assertEqual(rel.packs[0].path, pack.resolve())
+        self.assertEqual(rel.packs[0].stage, "after_seed")
+
+        no_script = tmp / "empty-pack"
+        no_script.mkdir()
+        bad_packs: list[tuple[dict[str, Any], str]] = [
+            ({"path": str(tmp / "missing")}, "missing pack directory"),
+            ({"path": str(no_script)}, "no scripts/apply_pack.py"),
+            ({"path": str(pack), "stage": "during_seed"}, "stage"),
+            ({"path": str(pack), "args": [3]}, "non-empty string"),
+            ({"path": str(pack), "args": ["--vault", "/elsewhere"]}, "reserved"),
+            ({"path": str(pack), "args": ["--standalone"]}, "reserved"),
+            ({"path": str(pack), "args": ["--vault=/elsewhere"]}, "reserved"),
+        ]
+        for spec, needle in bad_packs:
+            with self.subTest(pack=spec), self.assertRaises(ScenarioValidationError) as ctx:
+                self._scenario(tmp, [spec])
+            self.assertIn(needle, str(ctx.exception))
+
+        def scenario_with(assertion: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": "fm",
+                "description": "d",
+                "episodes": [{"id": "ep1", "steps": [{"kind": "scripted_turn", "prompt": "p"}], "assertions": [assertion]}],
+            }
+
+        ok = validate_scenario_dict(scenario_with({"check": "note_frontmatter", "cid": "a", "key": "k", "equals": None}), tmp)
+        self.assertEqual(ok.episodes[0].assertions[0].check, "note_frontmatter")
+        for bad in (
+            {"check": "note_frontmatter", "cid": "a", "key": "k"},
+            {"check": "note_frontmatter", "cid": "a", "key": "k", "equals": "x", "absent": True},
+            {"check": "note_frontmatter", "cid": "a", "key": "k", "absent": False},
+            {"check": "note_frontmatter", "cid": "a", "key": "k", "contains": ""},
+            {"check": "note_frontmatter", "key": "k", "equals": "x"},
+        ):
+            with self.subTest(assertion=bad), self.assertRaises(ScenarioValidationError):
+                validate_scenario_dict(scenario_with(bad), tmp)
+
+    def test_packs_apply_before_and_after_seed_and_land_in_episode_0(self) -> None:
+        tmp = temp_dir(self)
+        pack = self._make_pack(tmp)
+
+        before = self._scenario(tmp / "a", [{"path": str(pack), "args": ["--marker"]}], seed_hub=True)
+        ws = TrialWorkspace(tmp / "before-trial")
+        ws.setup_from_scenario(before)
+        vault_dir = ws.vault_dir
+        # Pack ran first, so the seed's customized hub wins and the pack never saw it.
+        self.assertIn("Seeded Hub", (vault_dir / "demo" / "README.md").read_text("utf-8"))
+        runs = self._runs(vault_dir)
+        self.assertEqual(len(runs), 1)
+        self.assertFalse(runs[0]["hub_existed"])
+        self.assertEqual(runs[0]["argv"][-1], "--marker")
+        self.assertEqual(runs[0]["argv"][:2], ["--vault", str(vault_dir)])
+        self.assertTrue((vault_dir / ".agents" / "skills" / "demo-pack" / "SKILL.md").is_file())
+        # Committed by the simulated human under episode-0, leaving a clean tree.
+        self.assertEqual(self._git_out(["status", "--porcelain"], vault_dir), "")
+        self.assertEqual(self._git_out(["log", "-1", "--format=%ae", "episode-0"], vault_dir), "sim-human@cadabby.local")
+        self.assertIn("demo/AGENTS.md", self._git_out(["ls-files"], vault_dir).splitlines())
+        self.assertIn("demo", Vault(vault_dir).discover_domains())
+        self.assertTrue((ws.trial_dir / "pack_install.log").is_file())
+
+        after = self._scenario(tmp / "b", [{"path": str(pack), "stage": "after_seed"}], seed_hub=True)
+        ws_after = TrialWorkspace(tmp / "after-trial")
+        ws_after.setup_from_scenario(after)
+        self.assertTrue(self._runs(ws_after.vault_dir)[0]["hub_existed"])
+        self.assertIn("Seeded Hub", (ws_after.vault_dir / "demo" / "README.md").read_text("utf-8"))
+
+        # Without a seed the pack's own hub is installed.
+        plain = self._scenario(tmp / "c", [{"path": str(pack)}])
+        ws_plain = TrialWorkspace(tmp / "plain-trial")
+        ws_plain.setup_from_scenario(plain)
+        self.assertIn("Pack Hub", (ws_plain.vault_dir / "demo" / "README.md").read_text("utf-8"))
+
+    def test_pack_installer_failure_raises_with_stderr(self) -> None:
+        tmp = temp_dir(self)
+        pack = self._make_pack(tmp)
+        (pack / "FAIL").write_text("", "utf-8")
+        sc = self._scenario(tmp, [{"path": str(pack)}])
+        ws = TrialWorkspace(tmp / "trial")
+        with self.assertRaises(RuntimeError) as ctx:
+            ws.setup_from_scenario(sc)
+        self.assertIn("boom: simulated installer failure", str(ctx.exception))
+        self.assertIn("[exit 1]", (ws.trial_dir / "pack_install.log").read_text("utf-8"))
+
+    def test_fork_refresh_packs_reapplies_with_upgrade(self) -> None:
+        tmp = temp_dir(self)
+        pack = self._make_pack(tmp)
+        sc = self._scenario(tmp, [{"path": str(pack)}])
+        ws = TrialWorkspace(tmp / "trial")
+        ws.setup_from_scenario(sc)
+
+        (pack / "SKILL.md").write_text("---\nname: demo-pack\ndescription: Demo pack skill: v2\n---\n# v2\n", "utf-8")
+
+        plain_fork = TrialWorkspace(tmp / "plain-fork")
+        plain_fork.fork_from_vault(ws.vault_dir, "episode-0")
+        self.assertIn("# v1", (plain_fork.vault_dir / ".agents" / "skills" / "demo-pack" / "SKILL.md").read_text("utf-8"))
+
+        fork = TrialWorkspace(tmp / "fork")
+        fork.fork_from_vault(ws.vault_dir, "episode-0", refresh_packs=sc.packs)
+        self.assertIn("# v2", (fork.vault_dir / ".agents" / "skills" / "demo-pack" / "SKILL.md").read_text("utf-8"))
+        runs = self._runs(fork.vault_dir)
+        self.assertEqual(len(runs), 2)
+        self.assertIn("--upgrade", runs[-1]["argv"])
+        self.assertEqual(self._git_out(["status", "--porcelain"], fork.vault_dir), "")
+        self.assertEqual(
+            self._git_out(["log", "-1", "--format=%ae|%s"], fork.vault_dir),
+            "sim-human@cadabby.local|sim: refresh packs at episode-0",
+        )
+
+    def test_note_frontmatter_equals_contains_absent(self) -> None:
+        vault = demo_vault(self)
+        write_note(
+            vault.root,
+            "wiki/fm-probe.md",
+            note_text(
+                "FM Probe",
+                extra=["severity: sev1", "draft_flag: true", "tags:", "  - sev/1", "  - area/auth", "owner_team: platform-auth"],
+                body="# FM Probe\n",
+            ),
+        )
+
+        def run(**params: Any) -> bool:
+            spec = AssertionSpec(check="note_frontmatter", params={"cid": "fm-probe", **params})
+            return evaluate_assertion(vault, spec).passed
+
+        self.assertTrue(run(key="severity", equals="sev1"))
+        self.assertFalse(run(key="severity", equals="sev2"))
+        self.assertTrue(run(key="draft_flag", equals=True))
+        self.assertFalse(run(key="draft_flag", equals="true"))
+        self.assertTrue(run(key="tags", equals=["sev/1", "area/auth"]))
+        self.assertTrue(run(key="tags", contains="sev/1"))
+        self.assertFalse(run(key="tags", contains="sev/2"))
+        self.assertFalse(run(key="tags", contains="sev"))
+        self.assertTrue(run(key="owner_team", contains="platform"))
+        self.assertTrue(run(key="superseded_by", absent=True))
+        self.assertFalse(run(key="severity", absent=True))
+        self.assertFalse(run(key="superseded_by", equals=None))
+        self.assertFalse(run(key="superseded_by", contains="x"))
+        missing = evaluate_assertion(vault, AssertionSpec(check="note_frontmatter", params={"cid": "nope", "key": "k", "absent": True}))
+        self.assertFalse(missing.passed)
+        self.assertIn("not found", missing.detail)
+
+    def test_preflight_detects_global_pack_skill_installs(self) -> None:
+        fake_home = temp_dir(self)
+        bins = {"agy": "/bin/agy", "claude": "/bin/claude"}
+        clean_runner = lambda _argv: (0, "No plugins.\n")  # noqa: E731
+        (fake_home / ".claude" / "skills" / "demo-pack").mkdir(parents=True)
+        (fake_home / ".agents" / "skills" / "demo-pack").mkdir(parents=True)
+        (fake_home / ".gemini" / "config" / "plugins" / "demo-pack").mkdir(parents=True)
+
+        # Not asked about the pack: no findings for it.
+        self.assertEqual(check_global_contamination(["agy", "claude"], home=fake_home, binaries=bins, runner=clean_runner), [])
+
+        findings = check_global_contamination(
+            ["agy", "claude"], home=fake_home, binaries=bins, runner=clean_runner, extra_skill_names=("demo-pack", "demo-pack")
+        )
+        self.assertEqual({f.harness for f in findings}, {"agy", "claude", "all"})
+        self.assertEqual(len(findings), 3)
+
+        listed_runner = lambda argv: (0, "- demo-pack (enabled, 0.1.0)\n" if "plugin" in argv else "\n")  # noqa: E731
+        pack_only = ("demo-pack",)
+        claude_only = check_global_contamination(
+            ["claude"], home=fake_home, binaries=bins, runner=listed_runner, extra_skill_names=pack_only
+        )
+        self.assertEqual({f.harness for f in claude_only}, {"claude", "all"})
+        agy_only = check_global_contamination(
+            ["agy"], home=fake_home, binaries=bins, runner=listed_runner, extra_skill_names=pack_only
+        )
+        self.assertIn("agy plugin list", {f.location for f in agy_only})
+
+        # The current Antigravity config root also counts for the core cadabby plugin.
+        core_home = temp_dir(self)
+        (core_home / ".gemini" / "config" / "plugins" / "cadabby").mkdir(parents=True)
+        core = check_global_contamination(["agy"], home=core_home, binaries={"agy": None}, runner=clean_runner)
+        self.assertEqual([f.location for f in core], [str((core_home / ".gemini" / "config" / "plugins" / "cadabby").resolve())])
+
+        report = run_preflight(["claude"], home=fake_home, runner=clean_runner, extra_skill_names=("demo-pack",))
+        self.assertFalse(report.is_ready(allow_global_contamination=False))
+
+    def test_cli_list_and_validate_surface_packs(self) -> None:
+        tmp = temp_dir(self)
+        pack = self._make_pack(tmp)
+        self._scenario(tmp, [{"path": "../../demo-pack"}])
+        sc_root = tmp / "scenarios"
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(sim_cli_main(["list", "--scenarios-dir", str(sc_root), "--json"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())[0]["packs"], ["demo-pack"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sim_cli_main(["validate", "--scenarios-dir", str(sc_root)]), 0)
+
+        (pack / "scripts" / "apply_pack.py").unlink()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(sim_cli_main(["validate", "--scenarios-dir", str(sc_root)]), 1)
+        self.assertIn("scripts/apply_pack.py", err.getvalue())
 
 
 if __name__ == "__main__":

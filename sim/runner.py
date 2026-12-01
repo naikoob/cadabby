@@ -116,6 +116,7 @@ class ForkSpec:
     source_vault: Path
     from_episode: int  # 1-based episode number to replay from (checks out episode-(N-1))
     refresh_shims: bool = False
+    refresh_packs: bool = False  # re-apply scenario packs with --upgrade onto the checkpoint
 
 
 def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -354,6 +355,7 @@ def run_trial(
                 fork_spec.source_vault,
                 base_tag,
                 refresh_shims=fork_spec.refresh_shims or config.refresh_shims,
+                refresh_packs=scenario.packs if fork_spec.refresh_packs else (),
             )
             start_idx = fork_spec.from_episode
             fork_meta = {
@@ -361,6 +363,7 @@ def run_trial(
                 "from_tag": base_tag,
                 "from_episode": fork_spec.from_episode,
                 "refresh_shims": fork_spec.refresh_shims or config.refresh_shims,
+                "refresh_packs": fork_spec.refresh_packs,
             }
         else:
             workspace.setup_from_scenario(scenario)

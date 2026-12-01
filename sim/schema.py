@@ -7,6 +7,7 @@ Zero external dependencies: scenarios are authored as directory bundles
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +22,12 @@ VALID_PRESETS: frozenset[str] = frozenset({"fresh-init", "demo-vault"})
 VALID_USER_OPS: frozenset[str] = frozenset({"say", "drop_raw", "obsidian_edit", "verify_human", "done"})
 VALID_STEP_KINDS: frozenset[str] = frozenset({"scripted_turn", "persona_turns"})
 VALID_OBSIDIAN_MODES: frozenset[str] = frozenset({"write", "append", "replace"})
+
+PackStage = Literal["before_seed", "after_seed"]
+VALID_PACK_STAGES: frozenset[str] = frozenset({"before_seed", "after_seed"})
+# Flags the runner owns: it always passes `--vault`, and sim vaults are always `cadabby init`-ed.
+_RESERVED_PACK_ARGS: frozenset[str] = frozenset({"--vault", "--standalone"})
+_RE_SKILL_NAME = re.compile(r"""^name:\s*["']?([A-Za-z0-9._-]+)""", re.MULTILINE)
 
 VALID_ASSERTION_CHECKS: frozenset[str] = frozenset(
     {
@@ -40,6 +47,7 @@ VALID_ASSERTION_CHECKS: frozenset[str] = frozenset(
         "mcp_not_called",
         "vault_unchanged",
         "file_exists",
+        "note_frontmatter",
     }
 )
 
@@ -115,6 +123,20 @@ class EpisodeSpec:
 
 
 @dataclass(frozen=True)
+class PackSpec:
+    """One add-on pack whose `scripts/apply_pack.py` runs against the trial vault before episode-0.
+
+    The contract is the Agent Skills / `cadabby-packs` layout: a directory holding
+    `scripts/apply_pack.py` that accepts `--vault <path>` (and `--upgrade` for fork refresh).
+    """
+
+    path: Path
+    args: tuple[str, ...] = ()
+    stage: PackStage = "before_seed"
+    skill_name: str | None = None
+
+
+@dataclass(frozen=True)
 class ScenarioSpec:
     """Validated top-level simulation scenario loaded from `scenario.json`."""
 
@@ -129,6 +151,7 @@ class ScenarioSpec:
     obsidian_templates: bool = False
     allow_governance_edits: tuple[str, ...] = ()
     fail_mode: str = "exit-immediately"
+    packs: tuple[PackSpec, ...] = ()
 
 
 def default_scenarios_root() -> Path:
@@ -211,7 +234,63 @@ def _parse_assertion(raw: Any, ctx: str) -> AssertionSpec:
     if check not in VALID_ASSERTION_CHECKS:
         raise ScenarioValidationError(f"{ctx}.check={check!r} is not supported; valid: {sorted(VALID_ASSERTION_CHECKS)}")
     params = {k: v for k, v in obj.items() if k != "check"}
+    if check == "note_frontmatter":
+        _require_str(params, "cid", ctx)
+        _require_str(params, "key", ctx)
+        modes = [m for m in ("equals", "contains", "absent") if m in params]
+        if len(modes) != 1:
+            raise ScenarioValidationError(f"{ctx}: note_frontmatter needs exactly one of equals/contains/absent, got {modes}")
+        if "absent" in params and params["absent"] is not True:
+            raise ScenarioValidationError(f"{ctx}.absent must be true")
+        if "contains" in params:
+            _require_str(params, "contains", ctx)
     return AssertionSpec(check=check, params=params)
+
+
+def _pack_skill_name(pack_dir: Path) -> str | None:
+    """The `name:` from the first frontmatter block of `<pack_dir>/SKILL.md`, if any."""
+    skill_md = pack_dir / "SKILL.md"
+    if not skill_md.is_file():
+        return None
+    text = skill_md.read_text("utf-8", errors="replace")
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    match = _RE_SKILL_NAME.search(text[3 : end if end != -1 else len(text)])
+    return match.group(1) if match else None
+
+
+def _parse_pack(raw: Any, ctx: str, scenario_dir: Path) -> PackSpec:
+    obj = _require_dict(raw, ctx)
+    raw_path = _require_str(obj, "path", ctx)
+    pack_dir = Path(raw_path)
+    if not pack_dir.is_absolute():
+        pack_dir = scenario_dir / pack_dir
+    pack_dir = pack_dir.resolve()
+    if not pack_dir.is_dir():
+        raise ScenarioValidationError(f"{ctx}.path references missing pack directory: {pack_dir}")
+    if not (pack_dir / "scripts" / "apply_pack.py").is_file():
+        raise ScenarioValidationError(f"{ctx}.path has no scripts/apply_pack.py: {pack_dir}")
+
+    args_raw = _require_list(obj.get("args", []), f"{ctx}.args")
+    args: list[str] = []
+    for i, arg in enumerate(args_raw):
+        if not isinstance(arg, str) or not arg.strip():
+            raise ScenarioValidationError(f"{ctx}.args[{i}] must be a non-empty string")
+        if arg.split("=", 1)[0] in _RESERVED_PACK_ARGS:
+            raise ScenarioValidationError(f"{ctx}.args[{i}]={arg!r} is reserved by the sim runner")
+        args.append(arg)
+
+    stage = obj.get("stage", "before_seed")
+    if not isinstance(stage, str) or stage not in VALID_PACK_STAGES:
+        raise ScenarioValidationError(f"{ctx}.stage={stage!r} must be one of {sorted(VALID_PACK_STAGES)}")
+
+    return PackSpec(
+        path=pack_dir,
+        args=tuple(args),
+        stage=stage,  # type: ignore[arg-type]
+        skill_name=_pack_skill_name(pack_dir),
+    )
 
 
 def _parse_rubric(raw: Any, ctx: str) -> JudgeRubric:
@@ -322,6 +401,11 @@ def validate_scenario_dict(data: Any, scenario_dir: Path) -> ScenarioSpec:
     if not isinstance(fail_mode, str) or fail_mode not in ("exit-immediately", "hang"):
         raise ScenarioValidationError(f"{ctx}.fail_mode={fail_mode!r} must be 'exit-immediately' or 'hang'")
 
+    packs = tuple(
+        _parse_pack(pk, f"{ctx}.packs[{i}]", scenario_dir)
+        for i, pk in enumerate(_require_list(obj.get("packs", []), f"{ctx}.packs"))
+    )
+
     episodes_raw = _require_list(obj.get("episodes"), f"{ctx}.episodes")
     if not episodes_raw:
         raise ScenarioValidationError(f"{ctx}.episodes must contain at least one episode")
@@ -344,6 +428,7 @@ def validate_scenario_dict(data: Any, scenario_dir: Path) -> ScenarioSpec:
         obsidian_templates=obsidian_templates,
         allow_governance_edits=allow_gov,
         fail_mode=fail_mode,
+        packs=packs,
     )
 
 
