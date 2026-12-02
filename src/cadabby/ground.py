@@ -144,10 +144,22 @@ class GroundNotesUseCase:
         anchor: str | None,
         budget_tokens: int | None,
         domains: dict[str, Any],
+        seen_directives: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         note_for_budget, matched_section, section_error = self._apply_section_anchor(note, anchor)
         domain_name = path_to_layer(note.rel_path)
         domain_def = domains.get(domain_name)
+        raw_directives = domain_def.directives_markdown if domain_def is not None else ""
+        directives_ref: str | None = None
+        if raw_directives and seen_directives is not None:
+            if domain_name in seen_directives:
+                directives_out = ""
+                directives_ref = seen_directives[domain_name]
+            else:
+                seen_directives[domain_name] = note.cid
+                directives_out = raw_directives
+        else:
+            directives_out = raw_directives
         if self.cache is not None:
             links, backlinks, sources = self.cache.get_note_neighborhood(note.cid)
         else:
@@ -164,13 +176,15 @@ class GroundNotesUseCase:
             "trust_tier": note.trust_tier,
             "source_hash": note.source_hash,
             "section": matched_section,
-            "directives": domain_def.directives_markdown if domain_def is not None else "",
+            "directives": directives_out,
             "content": content_to_return,
             "links": links,
             "backlinks": backlinks,
             "sources": sources,
             "truncated": truncated,
         }
+        if directives_ref is not None:
+            item["directives_ref"] = directives_ref
         if section_error is not None:
             item["section_error"] = section_error
         return item
@@ -259,6 +273,7 @@ class GroundNotesUseCase:
 
         results: list[dict[str, Any]] = []
         failures: list[Exception] = []
+        seen_directives: dict[str, str] = {}
         for raw_target in targets:
             try:
                 unwrapped = _strip_dot_slash(strip_link_wrapper(raw_target))
@@ -277,7 +292,7 @@ class GroundNotesUseCase:
                     {"target": raw_target, "error": {"code": info.code, "message": info.message, "retryable": info.retryable}}
                 )
                 continue
-            results.append(self._grounded(raw_target, note, anchor, budget_tokens, domains))
+            results.append(self._grounded(raw_target, note, anchor, budget_tokens, domains, seen_directives))
 
         if failures and len(failures) == len(results):
             raise failures[0]

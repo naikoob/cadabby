@@ -198,6 +198,13 @@ def enclosing_vault(target: Path) -> Path | None:
     return next((p for p in target.parents if (p / FILE_CONFIG).is_file()), None)
 
 
+def _hint_stale_mcp(report: list[str], root: Path, dst: Path) -> None:
+    existing = _plugin_entry_lenient(dst)
+    if existing is not None and _is_cadabby_entry(existing) and existing != make_mcp_server_entry(root):
+        rel = dst.relative_to(root).as_posix()
+        report.append(f"Stale Cadabby MCP path in {rel}: run 'cadabby install --all' to re-bind.")
+
+
 # User-owned vault documents (§7.6): written once by `init`, overwritten only
 # with --force, never touched by `install`.
 _USER_OWNED_FILES: tuple[str, ...] = (".gitignore", FILE_AGENTS, FILE_CLAUDE, FILE_GEMINI, FILE_STYLE, FILE_INDEX)
@@ -277,11 +284,17 @@ def init_vault(
         write_once(vault_tpl / filename, root / filename)
 
     # Vault-bound MCP configs: write-once like user files, then bound to this vault.
-    if write_once(vault_tpl / FILE_MCP, root / FILE_MCP):
-        bind_mcp(root / FILE_MCP)
+    mcp_dst = root / FILE_MCP
+    if write_once(vault_tpl / FILE_MCP, mcp_dst):
+        bind_mcp(mcp_dst)
+    else:
+        _hint_stale_mcp(report, root, mcp_dst)
     plugin_dst = root / DIR_AGENTS / "plugins" / "cadabby"
-    if write_once(get_repo_plugin_dir() / "mcp_config.json", plugin_dst / "mcp_config.json"):
-        bind_mcp(plugin_dst / "mcp_config.json")
+    plugin_mcp_dst = plugin_dst / "mcp_config.json"
+    if write_once(get_repo_plugin_dir() / "mcp_config.json", plugin_mcp_dst):
+        bind_mcp(plugin_mcp_dst)
+    else:
+        _hint_stale_mcp(report, root, plugin_mcp_dst)
 
     # Engine-owned: identical to what `install` refreshes.
     for subdir, rel_dest in ENGINE_OWNED_SHIMS:
@@ -318,13 +331,15 @@ def init_vault(
 def _is_cadabby_entry(entry: Any) -> bool:
     """Return True if an mcpServers entry looks like one Cadabby itself wrote.
 
-    Either form counts: a console script named cadabby, or `-m cadabby`.
+    Either form counts: a console script named cadabby (POSIX or Windows path),
+    or `-m cadabby`.
     """
     if not isinstance(entry, dict):
         return False
     raw_args = entry.get("args")
     args = [str(a) for a in raw_args] if isinstance(raw_args, (list, tuple)) else []
-    return Path(str(entry.get("command", ""))).name.startswith("cadabby") or "cadabby" in args
+    cmd_name = re.split(r"[/\\]", str(entry.get("command", "")))[-1].lower()
+    return cmd_name.startswith("cadabby") or "cadabby" in args
 
 
 def _entry_vault(entry: Any) -> str | None:
@@ -340,18 +355,44 @@ def _entry_vault(entry: Any) -> str | None:
     return None
 
 
-def _is_stale_self(existing: Any, desired: dict[str, Any]) -> bool:
-    """Return True if `existing` is Cadabby's own entry for the same vault.
+def _is_inside(path: Path, root: Path) -> bool:
+    """Return True if `path` resolves inside `root`."""
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
-    This is the case `install` exists to repair: the recorded interpreter path
-    is absolute (§7.2), so rebuilding a venv or upgrading Python leaves an entry
-    that names a binary which no longer exists, and the MCP server simply fails
-    to start. Refreshing it is not a conflict -- Cadabby wrote it, it points at
-    the same vault, and its only defect is naming a dead interpreter. An entry
-    bound to a *different* vault, or one Cadabby did not write, is a real
-    conflict and still requires --force.
+
+def _is_stale_self(
+    existing: Any,
+    desired: dict[str, Any],
+    *,
+    dest: Path | None = None,
+    vault_path: Path | None = None,
+) -> bool:
+    """Return True if `existing` is Cadabby's own entry eligible for non-forced repair.
+
+    Covers two cases `install` exists to repair:
+    1. Dead interpreter path for the same vault (venv rebuild / Python upgrade).
+    2. Workspace-local config inside `vault_path` whose recorded `--vault` path
+       is from another machine or a moved folder.
+    Shared/global configs or entries Cadabby did not write remain conflicts and
+    still require `--force`.
     """
-    return _is_cadabby_entry(existing) and _entry_vault(existing) == _entry_vault(desired)
+    if not _is_cadabby_entry(existing):
+        return False
+    recorded = _entry_vault(existing)
+    if recorded == _entry_vault(desired):
+        return True
+    if dest is not None and vault_path is not None and _is_inside(dest, vault_path):
+        return recorded is None or not Path(recorded).is_dir()
+    return False
+
+
+def legacy_antigravity_path(home: Path | None = None) -> Path:
+    """Pre-0.5.7 global Antigravity plugin path, retained for doctor diagnostics."""
+    return (home or Path.home()) / ".gemini" / "antigravity" / "plugins" / "cadabby"
 
 
 def default_antigravity_path(vault_path: Path | str | None = None, is_global: bool = False) -> Path:
@@ -359,10 +400,10 @@ def default_antigravity_path(vault_path: Path | str | None = None, is_global: bo
 
     When is_global is False and a vault_path is provided, targets the workspace
     plugin at <vault>/.agents/plugins/cadabby. Otherwise targets the user-global
-    directory at ~/.gemini/antigravity/plugins/cadabby.
+    directory at ~/.gemini/config/plugins/cadabby.
     """
     if is_global or vault_path is None:
-        return Path.home() / ".gemini" / "antigravity" / "plugins" / "cadabby"
+        return Path.home() / ".gemini" / "config" / "plugins" / "cadabby"
     return Path(vault_path).resolve() / DIR_AGENTS / "plugins" / "cadabby"
 
 
@@ -590,7 +631,12 @@ def _install_antigravity_bound(
         return False, f"Unexpected structure in {mcp_file}: expected an object with 'mcpServers'. Aborting."
     existing_entry = cur_cfg.get("mcpServers", {}).get("cadabby")
     entry_stale = existing_entry != desired_entry
-    if entry_stale and existing_entry is not None and not _is_stale_self(existing_entry, desired_entry) and not force:
+    if (
+        entry_stale
+        and existing_entry is not None
+        and not _is_stale_self(existing_entry, desired_entry, dest=dest, vault_path=resolved_vault)
+        and not force
+    ):
         return False, f"Conflict: Antigravity plugin at {dest} is configured for another vault. Use --force to overwrite."
 
     # Re-sync the plugin's own files, not just its MCP entry. They are
@@ -706,7 +752,12 @@ def install_claude(
     if existing_entry == desired_entry:
         return True, f"Claude MCP server already registered in {dest} (unchanged)."
 
-    rebinding = _is_stale_self(existing_entry, desired_entry)
+    rebinding = _is_stale_self(
+        existing_entry,
+        desired_entry,
+        dest=dest,
+        vault_path=Path(vault_path).resolve() if vault_path is not None else None,
+    )
     if existing_entry is not None and not rebinding and not force:
         return False, f"Conflict: mcpServers.cadabby already defined in {dest}. Use --force to overwrite."
 

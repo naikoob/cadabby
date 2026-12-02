@@ -115,6 +115,8 @@ _TOOL_SPECS: list[ToolSpec] = [
         "description": (
             "Retrieve note markdown (full note or a '#heading' section), domain directives, and 1-hop "
             "links/backlinks/sources with neighbor metadata (title, type, status, trust_tier, description). "
+            "When grounding multiple notes from the same domain in one batch, full 'directives' appear once "
+            "on the first note and subsequent notes carry 'directives_ref' pointing to its CID. "
             "A raw/<path> target returns that source's text (or filename_only: true for binaries like PDF) "
             "and its cited_by notes, with no trust tier: read sources this way, not with file tools. "
             "Returns one entry per target (kind 'note' or 'raw', or {target, error: {code, message, retryable}}); "

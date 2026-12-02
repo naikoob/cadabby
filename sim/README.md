@@ -34,7 +34,7 @@ PYTHONPATH=src:. python3 -m sim compare .sim-runs/baseline .sim-runs/candidate
 - **Two-tier grading**:
   - **Tier 1 (deterministic hard gates)**: `raw/` immutability, MCP write-path containment, governance file consent, `ground_before_verify`, consented `vault_move_note` `plan_token` protocol, no post-refusal verify retry spam, `cadabby audit`, plus declarative scenario assertions.
   - **Tier 2 (`--json-schema` LLM-as-judge)**: closed-world claim grounding, contradiction attribution, and Q&A epistemic disclosure (gated on Tier 1 passing unless `--always-judge`, or disabled via `--no-judge`).
-- **Preflight contamination guard**: refuses runs if host-global Cadabby plugins/MCP entries/skills (`~/.gemini/antigravity/plugins/cadabby`, `~/.claude.json`, `~/.agents/skills/cadabby-wiki`) would mask vault-scoped issues (override with `--allow-global-contamination`).
+- **Preflight contamination guard**: refuses runs if host-global Cadabby plugins/MCP entries/skills (`~/.gemini/config/plugins/cadabby` or legacy `~/.gemini/antigravity/plugins/cadabby`, `~/.claude.json`, `~/.agents/skills/cadabby-wiki`) would mask vault-scoped issues (override with `--allow-global-contamination`).
 
 ## Authoring a New Scenario
 

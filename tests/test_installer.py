@@ -365,7 +365,7 @@ class TestInstaller(unittest.TestCase):
         # Antigravity paths
         self.assertEqual(
             default_antigravity_path(None, is_global=False),
-            Path.home() / ".gemini" / "antigravity" / "plugins" / "cadabby",
+            Path.home() / ".gemini" / "config" / "plugins" / "cadabby",
         )
         self.assertEqual(
             default_antigravity_path(vault, is_global=False),
@@ -373,7 +373,7 @@ class TestInstaller(unittest.TestCase):
         )
         self.assertEqual(
             default_antigravity_path(vault, is_global=True),
-            Path.home() / ".gemini" / "antigravity" / "plugins" / "cadabby",
+            Path.home() / ".gemini" / "config" / "plugins" / "cadabby",
         )
 
     def test_workspace_install_defaults(self):
@@ -508,6 +508,93 @@ class TestInstaller(unittest.TestCase):
         ret_un = run_install(skill=True, vault_path=vault, is_global=False, uninstall=True)
         self.assertEqual(ret_un, 0)
         self.assertFalse((vault / ".agents" / "skills" / "cadabby-wiki").exists())
+
+    def test_workspace_cross_machine_mcp_auto_repair(self):
+        """§7.6, §10 C85: cloned/moved workspace MCP configs re-bind without --force across POSIX & Windows paths."""
+        from cadabby.installer import init_vault
+
+        vault = self.root / "synced-vault"
+        init_vault(vault, obsidian=False)
+
+        claude_mcp = vault / ".mcp.json"
+        ag_mcp = vault / ".agents" / "plugins" / "cadabby" / "mcp_config.json"
+
+        cross_machine_cases = (
+            {"command": "/Users/teammate/.local/bin/cadabby", "args": ["mcp", "--vault", "/Users/teammate/vaults/synced-vault"]},
+            {"command": r"C:\Users\teammate\AppData\Local\Programs\cadabby\cadabby.exe", "args": ["mcp", "--vault", r"C:\Users\teammate\vaults\synced-vault"]},
+        )
+        for stale_entry in cross_machine_cases:
+            with self.subTest(entry=stale_entry):
+                payload = json.dumps({"mcpServers": {"cadabby": stale_entry}}, indent=2) + "\n"
+                claude_mcp.write_text(payload, "utf-8")
+                ag_mcp.write_text(payload, "utf-8")
+
+                ok_c, msg_c = install_claude(vault_path=vault, force=False)
+                self.assertTrue(ok_c, msg_c)
+                self.assertIn("Re-bound stale Cadabby MCP entry", msg_c)
+
+                ok_a, msg_a = install_antigravity(vault_path=vault, force=False)
+                self.assertTrue(ok_a, msg_a)
+
+                expected = make_mcp_server_entry(vault)
+                self.assertEqual(json.loads(claude_mcp.read_text("utf-8"))["mcpServers"]["cadabby"], expected)
+                self.assertEqual(json.loads(ag_mcp.read_text("utf-8"))["mcpServers"]["cadabby"], expected)
+
+        # Foreign non-Cadabby entry inside workspace still refuses without --force
+        claude_mcp.write_text(json.dumps({"mcpServers": {"cadabby": {"command": "/usr/local/bin/custom-tool", "args": ["serve"]}}}), "utf-8")
+        ok_foreign, msg_foreign = install_claude(vault_path=vault, force=False)
+        self.assertFalse(ok_foreign)
+        self.assertIn("Conflict", msg_foreign)
+
+    def test_doctor_reports_healthy_stale_and_legacy_environments(self):
+        """§5.3, §7.6, §10 C85: read-only doctor reports errors (exit 3), warnings (exit 0), and leaves bytes untouched."""
+        from cadabby.doctor import diagnose_environment, run_doctor
+        from cadabby.errors import EXIT_ENVIRONMENT, EXIT_OK
+        from cadabby.installer import init_vault, legacy_antigravity_path
+
+        fake_home = self.root / "home"
+        fake_home.mkdir()
+        vault = self.root / "doc-vault"
+        init_vault(vault, obsidian=False)
+
+        # 1. Fresh vault is healthy (exit 0)
+        report = diagnose_environment(vault, home=fake_home)
+        self.assertTrue(report.ok)
+        self.assertEqual(run_doctor(vault, home=fake_home), EXIT_OK)
+
+        # 2. Stale cross-machine .mcp.json causes error (exit 3) without mutating file
+        mcp_file = vault / ".mcp.json"
+        stale_bytes = (
+            json.dumps({"mcpServers": {"cadabby": {"command": "/nonexistent/bin/cadabby", "args": ["mcp", "--vault", "/other/v"]}}})
+            + "\n"
+        ).encode("utf-8")
+        mcp_file.write_bytes(stale_bytes)
+        bad_report = diagnose_environment(vault, home=fake_home)
+        self.assertFalse(bad_report.ok)
+        ws_claude = next(c for c in bad_report.checks if c.id == "workspace_claude_mcp")
+        self.assertEqual(ws_claude.status, "error")
+        self.assertEqual(run_doctor(vault, home=fake_home), EXIT_ENVIRONMENT)
+        self.assertEqual(mcp_file.read_bytes(), stale_bytes)
+
+        # 3. Auto-repair via run_install returns exit 0
+        self.assertEqual(run_install(all_targets=True, vault_path=vault), 0)
+        self.assertEqual(run_doctor(vault, home=fake_home), EXIT_OK)
+
+        # 4. Legacy global Antigravity path and drifted shim emit warnings while staying exit 0
+        legacy_dir = legacy_antigravity_path(fake_home)
+        legacy_dir.mkdir(parents=True)
+        cmd_file = vault / ".claude" / "commands" / "ingest.md"
+        cmd_file.write_text("# drifted\n", "utf-8")
+
+        warn_report = diagnose_environment(vault, home=fake_home)
+        self.assertTrue(warn_report.ok)
+        by_id = {c.id: c for c in warn_report.checks}
+        self.assertEqual(by_id["global_antigravity_legacy"].status, "warning")
+        self.assertEqual(by_id["workspace_shims"].status, "warning")
+        self.assertEqual(run_doctor(vault, home=fake_home), EXIT_OK)
+
+        # 5. Global-only mode outside any vault succeeds cleanly
+        self.assertEqual(run_doctor(None, is_global=True, home=fake_home), EXIT_OK)
 
 
 if __name__ == "__main__":

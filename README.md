@@ -149,6 +149,20 @@ my-vault/
 └── .obsidian/            # (Optional) Pre-tuned Obsidian desktop settings
 ```
 
+### Adopting an Existing Obsidian Vault
+
+Cadabby can initialize directly over an existing Obsidian vault **without modifying your notes or `.obsidian/` settings**:
+
+```bash
+cadabby init --vault /path/to/your-obsidian-vault
+```
+
+- **Non-destructive by default**: Existing `.obsidian/` settings, notes, and attachments stay untouched. Cadabby adds `.cadabby.json`, `.mcp.json`, `AGENTS.md`, `STYLE.md`, `index.md`, `log.md`, `raw/`, `wiki/`, `.agents/`, and `.claude/` (re-running without `--force` skips files that already exist).
+- **Existing folders become domains**: Top-level note folders (e.g. `projects/`, `notes/`, `research/`) are discovered automatically as permissive cognitive domains with arbitrary nesting.
+- **Obsidian Templates compatibility**: If `.obsidian/templates.json` already names a template folder, Cadabby excludes it from indexing automatically. Omit `--obsidian-templates` if your vault already stores regular Markdown notes in `templates/`, since Cadabby refuses to hide an existing `templates/` folder containing notes (§7.5).
+- **Gradual schema adoption**: Run `cadabby lint --vault /path/to/your-obsidian-vault` to see which legacy notes are missing OKF frontmatter (`type`, `title`, `description`, `status`). Existing notes still index and search cleanly while you migrate over time or via `@technician`.
+- **Cross-machine Git / Obsidian Sync**: `.mcp.json` and `.agents/plugins/cadabby/mcp_config.json` record local executable and `--vault` paths for your machine. After cloning or syncing onto another computer, run `cadabby doctor` (or `cadabby install --check`) to inspect paths and `cadabby install --all` to re-bind them automatically without `--force`.
+
 ---
 
 ## 3. How to Use Cadabby
@@ -339,7 +353,8 @@ The first eight commands mirror the eight MCP tools; the rest are operator comma
 | `cadabby move` | Move or rename a note or folder subtree (`prefix/`) and repoint its links (dry-run by default; `--apply --plan-token <t>` writes what the dry run showed; a trailing `/` moves into a folder or moves a folder subtree) | `cadabby move wiki/Transformer customers/acme/ --apply --plan-token 3f9c…` |
 | `cadabby verify` | Stamp cryptographic attestation on note | `cadabby verify wiki/Transformer --human` |
 | `cadabby init` | Scaffold a new vault with all config & skills, optionally with Obsidian starter templates (`--obsidian-templates`) | `cadabby init --vault my-vault --obsidian` |
-| `cadabby install` | Register MCP configs in Antigravity or Claude Code | `cadabby install --antigravity` |
+| `cadabby install` | Register MCP configs (`--antigravity`, `--claude`), install standalone skill (`--skill`), or run diagnostics (`--check`) | `cadabby install --antigravity` |
+| `cadabby doctor` | Read-only check of Python/FTS5 runtime, vault config, harness bindings, and shims (alias: `install --check`) | `cadabby doctor --json` |
 | `cadabby mcp` | Launch the JSON-RPC 2.0 stdio MCP server | `cadabby mcp` |
 | `cadabby lint` | Run the six normative epistemic linting gates across all domains | `cadabby lint` |
 | `cadabby sync` | Scan files, update SQLite cache & rebuild `index.md` | `cadabby sync` |

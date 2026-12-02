@@ -691,6 +691,60 @@ Details here.
         self.assertEqual(item["type"], "account")
         self.assertIn("Never commit PII", item["directives"])
 
+    def test_ground_deduplicates_directives_within_same_domain_batch(self):
+        """§5.1, §10 C86: batched vault_ground emits domain directives once and sets directives_ref on repeats."""
+        for stem, title in (("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")):
+            (self.vault_dir / "customers" / f"{stem}.md").write_text(
+                f"---\ntype: account\ntitle: {title}\ndescription: Desc {title}\nstatus: active\n---\n# {title}\n",
+                encoding="utf-8",
+            )
+        for stem, title in (("one", "One"), ("two", "Two")):
+            (self.vault_dir / "wiki" / f"{stem}.md").write_text(
+                f"---\ntype: concept\ntitle: {title}\ndescription: Desc {title}\nstatus: active\n---\n# {title}\n",
+                encoding="utf-8",
+            )
+
+        with VaultCache(self.vault) as cache:
+            cache.scan()
+            batch = ground_notes(
+                self.vault,
+                ["customers/alpha", "customers/beta", "customers/gamma", "wiki/one", "wiki/two"],
+                cache=cache,
+            )
+
+            self.assertEqual(len(batch), 5)
+            self.assertIn("Never commit PII", batch[0]["directives"])
+            self.assertNotIn("directives_ref", batch[0])
+            for rep in (batch[1], batch[2]):
+                self.assertEqual(rep["directives"], "")
+                self.assertEqual(rep["directives_ref"], "customers/alpha")
+            for wiki_item in (batch[3], batch[4]):
+                self.assertEqual(wiki_item["directives"], "")
+                self.assertNotIn("directives_ref", wiki_item)
+
+            # A failed target earlier in the batch never suppresses directives on later valid notes.
+            with_missing = ground_notes(
+                self.vault,
+                ["customers/does-not-exist", "customers/beta", "customers/gamma"],
+                cache=cache,
+            )
+            self.assertIn("error", with_missing[0])
+            self.assertIn("Never commit PII", with_missing[1]["directives"])
+            self.assertNotIn("directives_ref", with_missing[1])
+            self.assertEqual(with_missing[2]["directives"], "")
+            self.assertEqual(with_missing[2]["directives_ref"], "customers/beta")
+
+        with McpServer(self.vault) as server:
+            res = server.handle_tools_call(
+                "vault_ground",
+                {"targets": ["customers/alpha", "customers/beta"]},
+            )
+            self.assertFalse(res.get("isError", False))
+            payload = json.loads(res["content"][0]["text"])
+            self.assertIn("Never commit PII", payload[0]["directives"])
+            self.assertEqual(payload[1]["directives"], "")
+            self.assertEqual(payload[1]["directives_ref"], "customers/alpha")
+
     def test_mcp_server_resources_list_and_read(self):
         with McpServer(self.vault) as server:
             # 1. Initialize

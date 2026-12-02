@@ -653,13 +653,15 @@ class TestInstallIsTheRefreshVerb(unittest.TestCase):
         self.assertEqual(after["mcpServers"]["other"], {"command": "keep-me"}, "merge must preserve foreign keys")
 
     def test_an_entry_for_another_vault_is_still_a_conflict(self):
+        other = self.dir / "somewhere-else"
+        other.mkdir()
         data = self._mcp()
-        data["mcpServers"]["cadabby"]["args"] = ["-m", "cadabby", "mcp", "--vault", "/somewhere/else"]
+        data["mcpServers"]["cadabby"]["args"] = ["-m", "cadabby", "mcp", "--vault", str(other)]
         (self.vault / ".mcp.json").write_text(json.dumps(data, indent=2))
 
         code, _ = self._install()
         self.assertEqual(code, EXIT_ENVIRONMENT)
-        self.assertEqual(self._mcp()["mcpServers"]["cadabby"]["args"][-1], "/somewhere/else")
+        self.assertEqual(self._mcp()["mcpServers"]["cadabby"]["args"][-1], str(other))
 
     def test_a_foreign_server_under_our_key_is_still_a_conflict(self):
         """Someone else's server registered as `cadabby` is not ours to rebind."""
@@ -877,7 +879,7 @@ class TestGlobalInstallBindsOnlyWhenAsked(unittest.TestCase):
         return code, out.getvalue() + err.getvalue()
 
     def _global_plugin(self):
-        return self.home / ".gemini" / "antigravity" / "plugins" / "cadabby"
+        return self.home / ".gemini" / "config" / "plugins" / "cadabby"
 
     def _global_claude_args(self):
         cfg = json.loads((self.home / ".claude.json").read_text("utf-8"))
@@ -1509,6 +1511,51 @@ class TestSimulationRemediations(unittest.TestCase):
         self.assertEqual(fm["status"], "active")
         self.assertEqual(fm["aliases"], ["K8s CrashLoop", "CLBO"])
         self.assertEqual(fm["severity"], "sev2")
+
+    def test_cli_doctor_and_install_check(self):
+        """§5.3, §7.6, §10 C85: `cadabby doctor` and `cadabby install --check` are read-only and emit JSON or exit 3 on stale config."""
+        from cadabby.errors import InvalidArgumentError
+
+        fake_home = self.dir / "fake-home"
+        fake_home.mkdir()
+        vault = self.dir / "doctor-cli-vault"
+        self.assertEqual(self._init(vault)[0], 0)
+        parser = build_parser()
+
+        with unittest.mock.patch.object(Path, "home", return_value=fake_home):
+            # 1. Healthy vault -> exit 0 via both `doctor` and `install --check`
+            for argv in (["--vault", str(vault), "doctor", "--json"], ["--vault", str(vault), "install", "--check", "--json"]):
+                args = parser.parse_args(argv)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = args.func(args)
+                self.assertEqual(code, 0)
+                payload = json.loads(out.getvalue())
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["counts"]["error"], 0)
+
+            # 2. Plant stale .mcp.json -> exit 3, file bytes untouched
+            mcp_file = vault / ".mcp.json"
+            stale = b'{"mcpServers":{"cadabby":{"command":"/missing/cadabby","args":["mcp","--vault","/other/v"]}}}\n'
+            mcp_file.write_bytes(stale)
+            args = parser.parse_args(["--vault", str(vault), "install", "--check", "--json"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = args.func(args)
+            self.assertEqual(code, EXIT_ENVIRONMENT)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertGreaterEqual(payload["counts"]["error"], 1)
+            self.assertEqual(mcp_file.read_bytes(), stale)
+
+            # 3. Invalid flag combinations on `install` raise InvalidArgumentError
+            for bad_argv in (
+                ["--vault", str(vault), "install", "--check", "--uninstall"],
+                ["--vault", str(vault), "install", "--claude", "--json"],
+            ):
+                bad_args = parser.parse_args(bad_argv)
+                with self.assertRaises(InvalidArgumentError):
+                    bad_args.func(bad_args)
 
 
 if __name__ == "__main__":

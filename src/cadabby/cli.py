@@ -19,6 +19,7 @@ from cadabby.adapters.disk_storage import DiskNoteStorage
 from cadabby.audit import run_vault_audit
 from cadabby.cache import VaultCache, reset_cache_files
 from cadabby.constants import DEFAULT_LIMIT, DIR_RAW, DIR_WIKI, NOTE_STATUSES, NOTE_TYPES, TRUST_TIERS
+from cadabby.doctor import run_doctor
 from cadabby.errors import (
     EXIT_ENVIRONMENT,
     EXIT_FINDINGS,
@@ -657,8 +658,47 @@ def _print_moc_overview(data: dict[str, Any]) -> None:
         print("  (none)")
 
 
+def _doctor_vault_root(args: argparse.Namespace) -> Path | None:
+    is_global = bool(getattr(args, "is_global", False))
+    vault_arg = getattr(args, "vault", None)
+    if vault_arg is not None:
+        return Vault.at(vault_arg).root
+    if is_global:
+        return None
+    try:
+        return Vault.open().root
+    except FileNotFoundError:
+        return None
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Run read-only vault, harness, and runtime environment checks (§5.3, §7.6)."""
+    is_global = bool(getattr(args, "is_global", False))
+    return run_doctor(
+        vault_path=_doctor_vault_root(args),
+        is_global=is_global,
+        as_json=bool(getattr(args, "json", False)),
+    )
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     """Install or uninstall Cadabby harness configurations (§7.6)."""
+    check_mode = bool(getattr(args, "check", False))
+    as_json = bool(getattr(args, "json", False))
+    if as_json and not check_mode:
+        raise InvalidArgumentError("--json on `install` is only supported with --check")
+    if check_mode:
+        if (
+            bool(getattr(args, "uninstall", False))
+            or bool(getattr(args, "dry_run", False))
+            or bool(getattr(args, "force", False))
+            or getattr(args, "path", None) is not None
+        ):
+            raise InvalidArgumentError(
+                "--check cannot be combined with --uninstall, --dry-run, --force, or --path"
+            )
+        return cmd_doctor(args)
+
     from cadabby.installer import run_install
 
     dest_path = Path(args.path) if getattr(args, "path", None) else None
@@ -945,6 +985,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--dry-run", action="store_true", help="Print changes without modifying files")
     p_install.add_argument("--path", help="Override destination install path")
     p_install.add_argument("--force", action="store_true", help="Overwrite conflicting harness configuration entries")
+    p_install.add_argument(
+        "--check",
+        action="store_true",
+        help="Run read-only harness and environment diagnostics (alias for `cadabby doctor`)",
+    )
+    p_install.add_argument("--json", action="store_true", help="Output `--check` diagnostics as JSON")
     p_install.set_defaults(func=cmd_install)
 
     # mcp
@@ -967,6 +1013,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--require-signed", action="store_true", help="Require signed commits")
     p_audit.add_argument("--json", action="store_true", help="Output as JSON")
     p_audit.set_defaults(func=cmd_audit)
+
+    # doctor
+    p_doctor = subparsers.add_parser("doctor", parents=[vault_parent], help="Check vault, harness, and environment health (read-only)")
+    p_doctor.add_argument("--global", dest="is_global", action="store_true", help="Inspect user-global harness configurations only")
+    p_doctor.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     return parser
 
