@@ -332,7 +332,12 @@ print(json.dumps({{"type": "result", {session_field!r}: sid, "result": "Handled 
         fake_agy = self._write_fake_cli(tmp / "fake-agy", session_field="conversation_id")
         fake_claude = self._write_fake_cli(tmp / "fake-claude", session_field="session_id")
 
-        for adapter in (AgyAdapter(binary=str(fake_agy), sandbox=True), ClaudeAdapter(binary=str(fake_claude))):
+        agy_adapter = AgyAdapter(binary=str(fake_agy), sandbox=True)
+        built_argv = agy_adapter.build_turn_argv("Turn 1", session_id=None, model=None, effort=None, cwd=tmp)
+        self.assertIn("--add-dir", built_argv)
+        self.assertEqual(built_argv[built_argv.index("--add-dir") + 1], str(tmp.resolve()))
+
+        for adapter in (agy_adapter, ClaudeAdapter(binary=str(fake_claude))):
             t1 = adapter.run_turn("Turn 1", session_id=None, cwd=tmp, env=dict(os.environ))
             self.assertEqual(t1.returncode, 0)
             self.assertEqual(t1.session_id, "sess-42")

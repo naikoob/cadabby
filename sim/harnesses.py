@@ -296,6 +296,7 @@ class AgyAdapter:
         session_id: str | None,
         model: str | None,
         effort: str | None,
+        cwd: Path | None = None,
     ) -> list[str]:
         argv = [
             self.binary,
@@ -305,6 +306,8 @@ class AgyAdapter:
             "stream-json",
             "--dangerously-skip-permissions",
         ]
+        if cwd is not None:
+            argv += ["--add-dir", str(cwd.resolve())]
         if self.sandbox:
             argv.append("--sandbox")
         if session_id:
@@ -326,7 +329,7 @@ class AgyAdapter:
         effort: str | None = None,
         timeout_s: int = 180,
     ) -> TurnTranscript:
-        argv = self.build_turn_argv(prompt, session_id=session_id, model=model, effort=effort)
+        argv = self.build_turn_argv(prompt, session_id=session_id, model=model, effort=effort, cwd=cwd)
         rc, stdout, stderr, elapsed_ms = _run_subprocess(argv, cwd=cwd, env=env, timeout_s=timeout_s)
         events, parsed_sid, text, tool_calls = parse_stream_json_events(stdout)
         return TurnTranscript(
