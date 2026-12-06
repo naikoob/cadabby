@@ -801,6 +801,54 @@ class TestLintExitCodes(unittest.TestCase):
                 self.assertEqual(self._lint(clean, json_mode=json_mode), 0)
 
 
+class TestLintDomainFilter(unittest.TestCase):
+    """C88: `--domain` filters notes and manifest errors while preserving cross-domain graph checks."""
+
+    def test_lint_domain_filter_preserves_cross_domain_links_and_rejects_unknown(self):
+        from cadabby.errors import InvalidArgumentError
+
+        vault_root = temp_dir(self) / "domain-lint"
+        (vault_root / "wiki").mkdir(parents=True)
+        (vault_root / "customers").mkdir(parents=True)
+        (vault_root / "ops").mkdir(parents=True)
+        (vault_root / ".cadabby.json").write_text('{"vault_name": "domain-lint"}\n', "utf-8")
+
+        # Wiki note has zero links inside wiki/, linked ONLY from customers/ (not an orphan!).
+        write_note(
+            vault_root,
+            "wiki/shared-concept.md",
+            note_text("Shared Concept", body="# Shared Concept\n\nReferenced across domains.\n"),
+        )
+        # Customer note links to wiki/shared-concept and also has a dead link inside customers/.
+        write_note(
+            vault_root,
+            "customers/acme.md",
+            note_text("Acme", body="# Acme\n\nSee [[shared-concept]] and [[missing-contact]].\n"),
+        )
+        # ops/ has a broken AGENTS.md manifest.
+        (vault_root / "ops" / "AGENTS.md").write_text(
+            "---\ndomain: wrong-name\n---\n# Ops\n",
+            "utf-8",
+        )
+
+        vault = Vault(vault_root)
+        # Filtering to wiki: cross-domain inbound link prevents NOTE_ORPHAN; customers/ and ops/ errors are excluded.
+        self.assertEqual(run_vault_lint(vault, domain="wiki"), [])
+
+        # Filtering to customers surfaces only customers/acme.md's dead link.
+        cust = run_vault_lint(vault, domain="customers")
+        self.assertEqual([(f.code, f.rel_path) for f in cust], [("LINK_DEAD", "customers/acme.md")])
+
+        # Filtering to ops surfaces its DOMAIN_MANIFEST_INVALID.
+        ops = run_vault_lint(vault, domain="ops")
+        self.assertEqual([(f.code, f.rel_path) for f in ops], [("DOMAIN_MANIFEST_INVALID", "ops/AGENTS.md")])
+
+        # Unknown domain raises InvalidArgumentError.
+        with self.assertRaises(InvalidArgumentError) as ctx:
+            run_vault_lint(vault, domain="nonexistent")
+        self.assertIn("nonexistent", str(ctx.exception))
+
+
 
 if __name__ == "__main__":
     unittest.main()

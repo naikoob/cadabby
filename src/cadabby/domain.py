@@ -8,6 +8,8 @@ Markdown text scanning (fences, headings, sections) lives in `markdown.py`.
 from __future__ import annotations
 
 import math
+import posixpath
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -189,23 +191,44 @@ class Note:
             )
         self.body = self.body.replace(old, new, 1)
 
-    def machine_attestation_refusal(self, method: str) -> str | None:
+    def machine_attestation_refusal(
+        self,
+        method: str,
+        *,
+        existing_sources: Collection[str] | None = None,
+    ) -> str | None:
         """Why an agent or process may not attest this note, or None (§3.4).
 
-        Two contradictions the engine can see: the body fences text as
-        unattested (an Unverified Supplement callout, under any method, since
-        an explicit `automated-check` would otherwise walk past it), and
-        `source-crosscheck` claimed for a note that cites no source. Other
-        methods on an unsourced note (a CI test of a runbook) are legitimate,
-        but must be named explicitly: MCP defaults the method to
-        `source-crosscheck` so an unconsidered call fails safe.
+        Contradictions the engine can see: the body fences text as unattested
+        (an Unverified Supplement callout, under any method, since an explicit
+        `automated-check` would otherwise walk past it), and `source-crosscheck`
+        claimed for a note whose `sources:` is empty or names any file missing
+        from `raw/`. Other methods on an unsourced note (a CI test of a runbook)
+        are legitimate, but must be named explicitly: MCP and CLI default the
+        method to `source-crosscheck` so an unconsidered call fails safe.
         `cadabby verify --human` shows the same reason as a warning.
         """
         if lines := unverified_supplement_lines(self.body):
             where = ", ".join(str(n) for n in lines)
             return f"the body has {len(lines)} Unverified Supplement callout(s) (body line {where})"
-        if method == "source-crosscheck" and not self.frontmatter.get("sources"):
-            return "method 'source-crosscheck' claims a check against sources, but `sources:` is empty"
+        if method == "source-crosscheck":
+            sources = self.frontmatter.get("sources")
+            if not sources or not isinstance(sources, list):
+                return "method 'source-crosscheck' claims a check against sources, but `sources:` is empty"
+            if existing_sources is not None:
+                missing = [
+                    str(s)
+                    for s in sources
+                    if not isinstance(s, str)
+                    or not s.strip()
+                    or posixpath.normpath(s.replace("\\", "/")) not in existing_sources
+                ]
+                if missing:
+                    listed = ", ".join(repr(s) for s in missing)
+                    return (
+                        f"method 'source-crosscheck' claims a check against sources, "
+                        f"but {len(missing)} cited source(s) do not exist in raw/: {listed}"
+                    )
         return None
 
     def add_attestation(
@@ -213,6 +236,8 @@ class Note:
         actor: str,
         method: str = "manual-review",
         at_iso: str | None = None,
+        *,
+        existing_sources: Collection[str] | None = None,
     ) -> tuple[dict[str, Any], str, bool]:
         """Add an attestation bound to the current body hash.
 
@@ -223,7 +248,9 @@ class Note:
             raise InvalidArgumentError(f"Invalid actor format '{actor}'. Must match {ACTOR_PATTERN}")
         # Before the dedupe below, so the answer does not depend on whether a
         # matching entry already exists. Humans may vouch for anything (§3.5).
-        if not is_actor_human(actor) and (why := self.machine_attestation_refusal(method)):
+        if not is_actor_human(actor) and (
+            why := self.machine_attestation_refusal(method, existing_sources=existing_sources)
+        ):
             raise VerificationRefusedError(
                 f"Refusing {actor} on {self.cid}: {why}; a machine attestation would contradict the note. "
                 f"Leave it unverified, ground the claim in raw/ first, or ask a person to run "
@@ -360,4 +387,20 @@ class DomainDefinition:
     def permissive(cls, name: str, path: Path, description: str | None = None) -> DomainDefinition:
         """An open domain with no manifest: any type, no source requirement (§2.2)."""
         return cls(name=name, path=path, description=description or f"{name.capitalize()} domain")
+
+    def to_resource_dict(self) -> dict[str, Any]:
+        """Inventory record exposed by `vault://domains` and `cadabby domains --json` (§5.2, §5.3)."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "allowed_types": self.allowed_types,
+            "require_sources": self.require_sources,
+            "has_directives": bool(self.directives_markdown),
+        }
+
+    def directives_text(self) -> str:
+        """Directives markdown exposed by `domain://{name}/directives` and `cadabby domains <name>` (§5.2, §5.3)."""
+        if self.directives_markdown:
+            return self.directives_markdown
+        return f"# {self.name.capitalize()} Directives\n\nNo custom directives configured."
 

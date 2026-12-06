@@ -1,0 +1,23 @@
+- id: cadabby-lint
+  name: Cadabby Epistemic Lint
+  description: Run Cadabby's six deterministic epistemic lint gates against the vault.
+  entry: cadabby lint
+  language: python
+  pass_filenames: false
+  always_run: true
+
+- id: cadabby-lint-strict
+  name: Cadabby Epistemic Lint (Strict)
+  description: Run Cadabby's six epistemic lint gates, failing on warnings as well as errors.
+  entry: cadabby lint --strict
+  language: python
+  pass_filenames: false
+  always_run: true
+
+- id: cadabby-audit
+  name: Cadabby Provenance Audit
+  description: Cross-check human:* verification endorsements against Git commit authorship.
+  entry: cadabby audit
+  language: python
+  pass_filenames: false
+  always_run: true

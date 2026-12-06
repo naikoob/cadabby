@@ -50,6 +50,7 @@ from cadabby.move import (
     _stable_wiki_target,
     _write_steps,
 )
+from cadabby.okf import is_actor_human
 from cadabby.paths import cid_to_path, path_to_cid
 from cadabby.ports import IndexCachePort, LedgerPort, NoteStoragePort, VaultLayoutPort
 from cadabby.resolve import (
@@ -425,7 +426,16 @@ class VerifyNoteUseCase:
                 f"(reviewed {expected_body_hash[:19]}..., now {note.body_hash[:19]}...); nothing was signed"
             )
 
-        attestation, new_tier, already_verified = note.add_attestation(actor=actor, method=method)
+        existing_sources = (
+            frozenset(self.storage.list_source_paths())
+            if not is_actor_human(actor) and method == "source-crosscheck"
+            else None
+        )
+        attestation, new_tier, already_verified = note.add_attestation(
+            actor=actor,
+            method=method,
+            existing_sources=existing_sources,
+        )
 
         if not already_verified:
             self.storage.save_note(note, expected_hash=note.source_hash)

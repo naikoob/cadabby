@@ -826,6 +826,20 @@ class TestEightToolSurface(unittest.TestCase):
             "machine-confirmed",
         )
 
+    def test_mcp_verify_source_crosscheck_refuses_missing_raw_source(self):
+        """§3.4, §5.4, §10 C87: vault_verify_note refuses when cited raw/ source is absent on disk."""
+        _note(
+            self.root,
+            "wiki/broken-cite.md",
+            "Claims something.",
+            extra="sources:\n  - raw/not-there.md",
+        )
+        before = (self.root / "wiki" / "broken-cite.md").read_bytes()
+        err = self._call("vault_verify_note", {"cid": "broken-cite"})
+        self.assertEqual((err["code"], err["retryable"]), ("VERIFICATION_REFUSED", False))
+        self.assertIn("raw/not-there.md", err["message"])
+        self.assertEqual((self.root / "wiki" / "broken-cite.md").read_bytes(), before)
+
     def test_verify_schema_advertises_the_strict_default(self):
         tools = {t["name"]: t for t in self.server.handle_tools_list()["tools"]}
         method = tools["vault_verify_note"]["inputSchema"]["properties"]["method"]

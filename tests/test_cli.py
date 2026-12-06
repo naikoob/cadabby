@@ -1557,6 +1557,192 @@ class TestSimulationRemediations(unittest.TestCase):
                 with self.assertRaises(InvalidArgumentError):
                     bad_args.func(bad_args)
 
+    def test_cli_verify_refuses_missing_raw_source_and_human_warns(self):
+        """§3.4, §5.4, §10 C87: CLI verify refuses missing raw/ under source-crosscheck and --human warns."""
+        from cadabby.cli import main
+
+        vault = copy_demo_vault(self.dir / "verify-missing-src")
+        bad_note = vault / "wiki" / "missing-src.md"
+        bad_note.write_text(
+            "---\ntype: concept\ntitle: Missing Src\ndescription: d\nstatus: active\nsources:\n  - raw/nope.md\n---\n# Missing Src\n\nBody.\n",
+            "utf-8",
+        )
+        before = bad_note.read_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["verify", "wiki/missing-src", "--vault", str(vault)])
+        self.assertEqual(ctx.exception.code, 3)
+        self.assertIn("VERIFICATION_REFUSED", err.getvalue())
+        self.assertIn("raw/nope.md", err.getvalue())
+        self.assertEqual(bad_note.read_bytes(), before)
+
+        # `--human --method source-crosscheck` warns about the missing source before prompting.
+        with (
+            unittest.mock.patch("sys.stdin.isatty", return_value=True),
+            unittest.mock.patch("getpass.getuser", return_value="alice"),
+            unittest.mock.patch("builtins.input", return_value="abort"),
+        ):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as h_ctx:
+                    main(["verify", "wiki/missing-src", "--vault", str(vault), "--human", "--method", "source-crosscheck"])
+        self.assertEqual(h_ctx.exception.code, 3)
+        self.assertIn("warning:", out.getvalue())
+        self.assertIn("raw/nope.md", out.getvalue())
+
+    def test_cli_domains_matches_mcp_resources_and_rejects_unknown(self):
+        """§5.2, §5.3, §10 C88: `cadabby domains` mirrors `vault://domains` and `domain://{name}/directives`."""
+        from cadabby.errors import EXIT_ENVIRONMENT
+
+        vault = self.dir / "domains-cli-vault"
+        self.assertEqual(self._init(vault)[0], 0)
+        cust = vault / "customers"
+        cust.mkdir()
+        (cust / "AGENTS.md").write_text(
+            "---\ndescription: Customer dossiers\nallowed_types:\n  - account\nrequire_sources: false\n---\n# Customers\n\nKeep accounts crisp.\n",
+            "utf-8",
+        )
+        parser = build_parser()
+
+        with McpServer(Vault(vault)) as server:
+            expected_domains = json.loads(server.handle_resources_read("vault://domains")["contents"][0]["text"])
+            expected_cust_dir = server.handle_resources_read("domain://customers/directives")["contents"][0]["text"]
+            expected_wiki_dir = server.handle_resources_read("domain://wiki/directives")["contents"][0]["text"]
+
+        # 1. `cadabby domains --json` equals `vault://domains`
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "domains", "--json"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(json.loads(out.getvalue()), expected_domains)
+
+        # 2. Text listing shows discovered domains
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "domains"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertIn("customers", out.getvalue())
+        self.assertIn("Customer dossiers", out.getvalue())
+
+        # 3. `cadabby domains customers` matches `domain://customers/directives`
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "domains", "customers"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(out.getvalue().strip(), expected_cust_dir.strip())
+
+        # 4. `cadabby domains wiki` falls back to placeholder matching MCP resource
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "domains", "wiki"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(out.getvalue().strip(), expected_wiki_dir.strip())
+
+        # 5. `cadabby domains customers --json` includes metadata + directives
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "domains", "customers", "--json"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        cust_json = json.loads(out.getvalue())
+        self.assertEqual(cust_json["name"], "customers")
+        self.assertEqual(cust_json["directives"], expected_cust_dir)
+
+        # 6. Unknown domain exits 3
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad = parser.parse_args(["--vault", str(vault), "domains", "nope"])
+            self.assertEqual(_run_like_main(bad.func, bad), EXIT_ENVIRONMENT)
+
+    def test_cli_lint_strict_and_domain_flags(self):
+        """§5.3, §6.3, §10 C88: `cadabby lint --strict` exits 1 on warnings while keeping warning severity; `--domain` scopes output."""
+        from cadabby.errors import EXIT_ENVIRONMENT, EXIT_FINDINGS, EXIT_OK
+
+        vault = self.dir / "lint-strict-vault"
+        self.assertEqual(self._init(vault)[0], 0)
+        (vault / "customers").mkdir()
+        # Wiki has only an orphan note (warning); customers is completely clean.
+        (vault / "wiki" / "lone.md").write_text(
+            "---\ntype: concept\ntitle: Lone\ndescription: Lonely note\nstatus: active\n---\n# Lone\n\nNo links.\n",
+            "utf-8",
+        )
+        parser = build_parser()
+
+        # Without --strict: warning-only vault exits 0
+        for argv in (["--vault", str(vault), "lint"], ["--vault", str(vault), "lint", "--json"]):
+            args = parser.parse_args(argv)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(args.func(args), EXIT_OK)
+
+        # With --strict: exits 1 in both text and JSON, and severity remains "warning" (§6.3)
+        for is_json in (False, True):
+            argv = ["--vault", str(vault), "lint", "--strict"] + (["--json"] if is_json else [])
+            args = parser.parse_args(argv)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(args.func(args), EXIT_FINDINGS)
+            if is_json:
+                items = json.loads(out.getvalue())
+                self.assertEqual(len(items), 1)
+                self.assertEqual((items[0]["code"], items[0]["severity"]), ("NOTE_ORPHAN", "warning"))
+
+        # --domain customers ignores wiki warnings even with --strict
+        out = io.StringIO()
+        args = parser.parse_args(["--vault", str(vault), "lint", "--strict", "--domain", "customers"])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), EXIT_OK)
+        self.assertIn("Domain 'customers' is clean", out.getvalue())
+
+        # --domain nonexistent exits 3
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad = parser.parse_args(["--vault", str(vault), "lint", "--domain", "nonexistent"])
+            self.assertEqual(_run_like_main(bad.func, bad), EXIT_ENVIRONMENT)
+
+    def test_cli_version_flag_and_pre_commit_hooks(self):
+        """§5.3, §10 C88: `-V`/`--version` outputs `cadabby <__version__>` and `.pre-commit-hooks.yaml` commands parse cleanly."""
+        import shlex
+        from cadabby import __version__
+
+        parser = build_parser()
+        for flag in ("--version", "-V"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args([flag])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(out.getvalue().strip(), f"cadabby {__version__}")
+
+        hooks_path = Path(__file__).resolve().parent.parent / ".pre-commit-hooks.yaml"
+        self.assertTrue(hooks_path.is_file(), ".pre-commit-hooks.yaml missing at repo root")
+        text = hooks_path.read_text("utf-8")
+
+        hooks: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("- "):
+                if current is not None:
+                    hooks.append(current)
+                current = {}
+                stripped = stripped[2:].strip()
+            assert current is not None and ":" in stripped, f"Unexpected line in .pre-commit-hooks.yaml: {raw_line!r}"
+            k, v = stripped.split(":", 1)
+            current[k.strip()] = v.strip()
+        if current is not None:
+            hooks.append(current)
+
+        ids = [h["id"] for h in hooks]
+        self.assertEqual(ids, ["cadabby-lint", "cadabby-lint-strict", "cadabby-audit"])
+        for h in hooks:
+            self.assertEqual(h["language"], "python")
+            self.assertEqual(h["pass_filenames"], "false")
+            self.assertEqual(h["always_run"], "true")
+            argv = shlex.split(h["entry"])
+            self.assertEqual(argv[0], "cadabby")
+            parsed = parser.parse_args(argv[1:])
+            self.assertIsNotNone(parsed.func)
+
 
 if __name__ == "__main__":
     unittest.main()

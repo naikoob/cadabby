@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from cadabby import __version__
 from cadabby.adapters.disk_storage import DiskNoteStorage
 from cadabby.audit import run_vault_audit
 from cadabby.cache import VaultCache, reset_cache_files
@@ -393,7 +394,8 @@ def _confirm_human_attestation(vault: Vault, cid: str, actor: str, method: str) 
     print(f"  as:   {actor}")
     # What an agent would be refused is still a person's to vouch for (§3.4,
     # §3.5), but they should know they are signing text marked unattested.
-    if why := note.machine_attestation_refusal(method):
+    existing_sources = frozenset(storage.list_source_paths()) if method == "source-crosscheck" else None
+    if why := note.machine_attestation_refusal(method, existing_sources=existing_sources):
         print(f"  warning: {why}; you are vouching for it yourself")
     try:
         answer = input(f"Type {token} to sign, anything else to abort: ")
@@ -525,27 +527,73 @@ def _print_findings(findings: list[dict[str, Any]]) -> None:
 def cmd_lint(args: argparse.Namespace) -> int:
     """Run six-gate epistemic linting."""
     vault = resolve_cli_vault(args)
+    strict = bool(getattr(args, "strict", False))
+    domain = getattr(args, "domain", None)
     with VaultCache(vault) as cache:
-        findings = run_vault_lint(vault, cache=cache)
+        findings = run_vault_lint(vault, cache=cache, domain=domain)
+
+    has_failures = bool(findings) if strict else any(f.severity == "error" for f in findings)
 
     if args.json:
         out = [f.to_dict() for f in findings]
         print(json.dumps(out, indent=2))
-        has_errors = any(f.severity == "error" for f in findings)
-        return EXIT_FINDINGS if has_errors else EXIT_OK
+        return EXIT_FINDINGS if has_failures else EXIT_OK
 
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]
 
     if not findings:
-        print("Vault is clean. All six normative gates passed.")
+        if domain:
+            print(f"Domain '{domain}' is clean. All six normative gates passed.")
+        else:
+            print("Vault is clean. All six normative gates passed.")
         return EXIT_OK
 
     print(f"\nEpistemic Lint Results: {len(errors)} error(s), {len(warnings)} warning(s)\n")
     _print_findings([f.to_dict() for f in findings])
     print()
 
-    return EXIT_FINDINGS if errors else EXIT_OK
+    return EXIT_FINDINGS if has_failures else EXIT_OK
+
+
+def cmd_domains(args: argparse.Namespace) -> int:
+    """List discovered cognitive domains or print one domain's directives (§5.2, §5.3)."""
+    vault = resolve_cli_vault(args)
+    domains = vault.discover_domains()
+    name = getattr(args, "name", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if name is not None:
+        domain_def = domains.get(name)
+        if domain_def is None:
+            raise InvalidArgumentError(
+                f"Unknown domain '{name}'. Available domains: {', '.join(sorted(domains))}"
+            )
+        if as_json:
+            payload = {**domain_def.to_resource_dict(), "directives": domain_def.directives_markdown}
+            print(json.dumps(payload, indent=2))
+        else:
+            print(domain_def.directives_text())
+        return EXIT_OK
+
+    inventory = {d_name: d.to_resource_dict() for d_name, d in domains.items()}
+    if as_json:
+        print(json.dumps(inventory, indent=2))
+        return EXIT_OK
+
+    print("\nDiscovered Cognitive Domains:\n")
+    print(f"{'DOMAIN':<16} {'SOURCES':<9} {'DIRECTIVES':<12} {'ALLOWED TYPES':<28} {'DESCRIPTION'}")
+    print("-" * 92)
+    for d_name, d in domains.items():
+        sources_label = "required" if d.require_sources else "optional"
+        dir_label = "yes" if d.directives_markdown else "no"
+        types_label = ", ".join(d.allowed_types) if d.allowed_types is not None else "(open)"
+        if len(types_label) > 26:
+            types_label = types_label[:23] + "..."
+        desc = d.description or "-"
+        print(f"{d_name:<16} {sources_label:<9} {dir_label:<12} {types_label:<28} {desc}")
+    print()
+    return EXIT_OK
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -805,6 +853,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Epistemically auditable LLM Wiki engine for humans and AI agents.",
     )
     parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
         "--vault",
         type=Path,
         default=None,
@@ -999,6 +1053,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # lint
     p_lint = subparsers.add_parser("lint", parents=[vault_parent], help="Run six-gate epistemic linting")
+    p_lint.add_argument("--strict", action="store_true", help="Exit 1 on warnings as well as errors")
+    p_lint.add_argument("--domain", default=None, help="Filter lint output and exit code to a single cognitive domain")
     p_lint.add_argument("--json", action="store_true", help="Output as JSON")
     p_lint.set_defaults(func=cmd_lint)
 
@@ -1019,6 +1075,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--global", dest="is_global", action="store_true", help="Inspect user-global harness configurations only")
     p_doctor.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    # domains
+    p_domains = subparsers.add_parser(
+        "domains", parents=[vault_parent], help="List discovered cognitive domains or print one domain's directives"
+    )
+    p_domains.add_argument("name", nargs="?", help="Domain name to display directives for (omit to list all domains)")
+    p_domains.add_argument("--json", action="store_true", help="Output as JSON")
+    p_domains.set_defaults(func=cmd_domains)
 
     return parser
 

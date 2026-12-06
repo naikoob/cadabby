@@ -392,3 +392,32 @@ class TestMachineAttestationGuard(unittest.TestCase):
         # A CI test of an unsourced runbook claims no source check.
         _, tier, _ = self._note("Claim.\n", sources=False).add_attestation(actor="process:ci", method="synthetic-test")
         self.assertEqual(tier, "machine-confirmed")
+
+    def test_source_crosscheck_refuses_missing_and_invalid_raw_sources(self):
+        """§3.4, §10 C87: when existing_sources is known, source-crosscheck requires every entry to resolve in raw/."""
+        from cadabby.errors import VerificationRefusedError
+
+        present = frozenset({"raw/paper.md"})
+        for bad_source in ("raw/missing.md", "raw/../wiki/escape.md", "raw/.hidden.md", "   "):
+            text = (
+                "---\ntype: concept\ntitle: N\ndescription: d\nstatus: active\n"
+                f"sources:\n  - {bad_source!r}\n---\n# N\n\nClaim.\n"
+            )
+            note = Note.from_raw("wiki/n", "wiki/n.md", text)
+            with self.subTest(bad_source=bad_source):
+                with self.assertRaises(VerificationRefusedError) as ctx:
+                    note.add_attestation(actor="agent:a", method="source-crosscheck", existing_sources=present)
+                self.assertIn("do not exist in raw/", str(ctx.exception))
+                self.assertEqual(note.trust_tier, "unverified")
+                # An explicit non-crosscheck method does not claim raw/ checking.
+                _, tier, _ = note.add_attestation(actor="process:ci", method="synthetic-test", existing_sources=present)
+                self.assertEqual(tier, "machine-confirmed")
+
+        # `./raw/paper.md` normalizes to `raw/paper.md` matching Gate 4 / C33.
+        dot_slash = Note.from_raw(
+            "wiki/ok",
+            "wiki/ok.md",
+            "---\ntype: concept\ntitle: Ok\ndescription: d\nstatus: active\nsources:\n  - ./raw/paper.md\n---\n# Ok\n",
+        )
+        _, tier, _ = dot_slash.add_attestation(actor="agent:a", method="source-crosscheck", existing_sources=present)
+        self.assertEqual(tier, "machine-confirmed")

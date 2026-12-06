@@ -22,6 +22,7 @@ from cadabby.constants import (
     REQUIRED_FRONTMATTER_FIELDS,
 )
 from cadabby.domain import DomainDefinition
+from cadabby.errors import InvalidArgumentError
 from cadabby.frontmatter import FrontmatterParseError, parse_frontmatter
 from cadabby.graph import (
     LINK_KIND_MARKDOWN,
@@ -43,7 +44,7 @@ from cadabby.okf import (
     is_valid_timestamp,
     tag_has_whitespace,
 )
-from cadabby.paths import cid_to_path
+from cadabby.paths import cid_to_path, path_to_layer
 from cadabby.vault import Vault
 
 
@@ -88,7 +89,12 @@ class _NoteRow:
     trust_tier: str | None
 
 
-def run_vault_lint(vault: Vault, cache: VaultCache | None = None) -> list[LintFinding]:
+def run_vault_lint(
+    vault: Vault,
+    cache: VaultCache | None = None,
+    *,
+    domain: str | None = None,
+) -> list[LintFinding]:
     """Execute the six normative lint gates against the vault.
 
     1. Schema Integrity
@@ -97,11 +103,15 @@ def run_vault_lint(vault: Vault, cache: VaultCache | None = None) -> list[LintFi
     4. Provenance Check
     5. Graph Connectivity
     6. Verification Integrity
+
+    When `domain` is given, all six gates still scan the full vault so
+    cross-domain links and orphan prevention stay accurate (§6.3), and the
+    returned findings are filtered to that domain.
     """
     if cache is not None:
-        return _run_vault_lint_impl(vault, cache)
+        return _run_vault_lint_impl(vault, cache, domain=domain)
     with VaultCache(vault) as local_cache:
-        return _run_vault_lint_impl(vault, local_cache)
+        return _run_vault_lint_impl(vault, local_cache, domain=domain)
 
 
 def _markdown_path_hint(source_cid: str, target_raw: str, resolver: LinkTargetIndex) -> str:
@@ -156,12 +166,21 @@ def _raw_link_findings(vault: Vault, notes: Iterable[_NoteRow]) -> Iterator[Lint
             )
 
 
-def _run_vault_lint_impl(vault: Vault, cache: VaultCache) -> list[LintFinding]:
+def _run_vault_lint_impl(
+    vault: Vault,
+    cache: VaultCache,
+    *,
+    domain: str | None = None,
+) -> list[LintFinding]:
     # The scan is the only pass that reads and parses note files. Every gate
     # below reads its rows, so lint costs one incremental scan instead of a
     # second full read and parse of the vault.
     cache.scan()
     domains = vault.discover_domains()
+    if domain is not None and domain not in domains:
+        raise InvalidArgumentError(
+            f"Unknown domain '{domain}'. Available domains: {', '.join(sorted(domains))}"
+        )
     notes = _load_note_rows(cache)
     notes_by_cid = {note.cid: note for note in notes}
 
@@ -172,6 +191,8 @@ def _run_vault_lint_impl(vault: Vault, cache: VaultCache) -> list[LintFinding]:
     findings.extend(_source_findings(cache))  # Gate 4
     findings.extend(_raw_link_findings(vault, notes))  # Gate 4 (in-body citations)
     findings.extend(_orphan_findings(cache))  # Gate 5
+    if domain is not None:
+        findings = [f for f in findings if path_to_layer(f.rel_path) == domain]
     return findings
 
 

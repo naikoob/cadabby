@@ -1116,3 +1116,67 @@ class TestRefusedVerificationIsANoOp(unittest.TestCase):
             verify_note(vault, "wiki/guessed", actor="agent:verifier", method="source-crosscheck")
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(vault.log_path.read_bytes() if vault.log_path.exists() else b"", log_before)
+
+    def test_verify_source_crosscheck_refuses_missing_raw_source_on_both_storages(self):
+        """§3.4, §9.1, §10 C87: DiskNoteStorage and InMemoryNoteStorage both refuse missing sources under source-crosscheck."""
+        from cadabby.adapters.memory_storage import InMemoryLedger, InMemoryNoteStorage
+        from cadabby.errors import VerificationRefusedError
+        from cadabby.ops import ScaffoldNoteUseCase, VerifyNoteUseCase, verify_note
+        from tests.helpers import copy_demo_vault, note_text, temp_dir, write_note
+
+        # 1. Disk storage
+        root = copy_demo_vault(temp_dir(self) / "demo-vault")
+        vault = Vault(root)
+        path = write_note(
+            root,
+            "wiki/phantom.md",
+            note_text(
+                "Phantom",
+                extra=["sources:", "  - raw/does-not-exist.md"],
+                body="# Phantom\n\nCites a ghost source.\n",
+            ),
+        )
+        before = path.read_bytes()
+        log_before = vault.log_path.read_bytes() if vault.log_path.exists() else b""
+        with self.assertRaises(VerificationRefusedError) as ctx:
+            verify_note(vault, "wiki/phantom", actor="agent:verifier", method="source-crosscheck")
+        self.assertIn("raw/does-not-exist.md", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(vault.log_path.read_bytes() if vault.log_path.exists() else b"", log_before)
+
+        # Normalized ./raw/... succeeds on disk when present.
+        present_path = write_note(
+            root,
+            "wiki/normalized.md",
+            note_text(
+                "Normalized",
+                extra=["sources:", "  - ./raw/karpathy-llm-wiki-gist.md"],
+                body="# Normalized\n\nValid source.\n",
+            ),
+        )
+        self.assertEqual(
+            verify_note(vault, "wiki/normalized", actor="agent:verifier", method="source-crosscheck")["trust_tier"],
+            "machine-confirmed",
+        )
+        self.assertTrue(present_path.is_file())
+
+        # 2. In-memory storage twin
+        mem = InMemoryNoteStorage()
+        mem.put_source("raw/real.md", "# Real\n")
+        ledger = InMemoryLedger()
+        scaff = ScaffoldNoteUseCase(mem, ledger)
+        scaff.execute(title="Missing Ref", type_="concept", description="d", sources=["raw/nope.md"])
+        verifier = VerifyNoteUseCase(mem, ledger)
+        with self.assertRaises(VerificationRefusedError) as mem_ctx:
+            verifier.execute("wiki/missing-ref", actor="agent:v", method="source-crosscheck")
+        self.assertIn("raw/nope.md", str(mem_ctx.exception))
+        self.assertEqual(mem.get_note("wiki/missing-ref").trust_tier, "unverified")
+        self.assertEqual(len(ledger.entries), 1)
+        # Non-crosscheck method still succeeds on the twin.
+        self.assertEqual(verifier.execute("wiki/missing-ref", actor="process:ci", method="synthetic-test").trust_tier, "machine-confirmed")
+
+        scaff.execute(title="Present Ref", type_="concept", description="d", sources=["./raw/real.md"])
+        self.assertEqual(
+            verifier.execute("wiki/present-ref", actor="agent:v", method="source-crosscheck").trust_tier,
+            "machine-confirmed",
+        )

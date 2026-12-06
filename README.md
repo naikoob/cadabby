@@ -34,6 +34,7 @@ pipx install cadabby       # equivalent
 Verify:
 
 ```bash
+cadabby --version
 cadabby --help
 ```
 
@@ -355,10 +356,26 @@ The first eight commands mirror the eight MCP tools; the rest are operator comma
 | `cadabby init` | Scaffold a new vault with all config & skills, optionally with Obsidian starter templates (`--obsidian-templates`) | `cadabby init --vault my-vault --obsidian` |
 | `cadabby install` | Register MCP configs (`--antigravity`, `--claude`), install standalone skill (`--skill`), or run diagnostics (`--check`) | `cadabby install --antigravity` |
 | `cadabby doctor` | Read-only check of Python/FTS5 runtime, vault config, harness bindings, and shims (alias: `install --check`) | `cadabby doctor --json` |
+| `cadabby domains` | List discovered cognitive domains or inspect one domain's directives (`vault://domains` / `domain://{name}/directives`) | `cadabby domains customers` |
 | `cadabby mcp` | Launch the JSON-RPC 2.0 stdio MCP server | `cadabby mcp` |
-| `cadabby lint` | Run the six normative epistemic linting gates across all domains | `cadabby lint` |
+| `cadabby lint` | Run the six normative epistemic linting gates across all domains (`--strict` fails on warnings; `--domain` scopes to one domain) | `cadabby lint --strict --domain wiki` |
 | `cadabby sync` | Scan files, update SQLite cache & rebuild `index.md` | `cadabby sync` |
 | `cadabby audit` | Check Git blame provenance of human attestations | `cadabby audit --require-signed` |
+
+The root parser also accepts `--version` / `-V` to print the installed Cadabby version.
+
+### Pre-commit Integration
+
+Cadabby ships a [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) at the repository root with `cadabby-lint`, `cadabby-lint-strict`, and `cadabby-audit` hooks:
+
+```yaml
+repos:
+  - repo: https://github.com/naikoob/cadabby
+    rev: v0.5.7
+    hooks:
+      - id: cadabby-lint        # or cadabby-lint-strict to fail on warnings
+      - id: cadabby-audit       # verify human:* endorsements against Git authorship
+```
 
 ---
 

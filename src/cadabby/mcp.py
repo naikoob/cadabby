@@ -297,9 +297,10 @@ _TOOL_SPECS: list[ToolSpec] = [
             "Appends a verification entry stamped by: agent:<client_id>, at: now, and of: the current body "
             "hash. Writing human:* over MCP is refused; a human signs with `cadabby verify <cid> --human`. "
             "Refused (VERIFICATION_REFUSED) when the body has an Unverified Supplement callout, or for method "
-            "'source-crosscheck' when sources: is empty: leave such a note unverified. Method defaults to "
-            "'source-crosscheck', so a call that names no method is refused on a note citing no source; pass "
-            "a method explicitly to attest something other than a check against sources."
+            "'source-crosscheck' when sources: is empty or cites any file not present in raw/: leave such a note "
+            "unverified. Method defaults to 'source-crosscheck', so a call that names no method is refused on a "
+            "note with missing or empty sources; pass a method explicitly to attest something other than a check "
+            "against sources."
         ),
         "inputSchema": {
             "type": "object",
@@ -717,16 +718,7 @@ class McpServer:
         """Read content of an exposed MCP resource."""
         domains = self.vault.discover_domains()
         if uri == "vault://domains":
-            data = {
-                name: {
-                    "name": d.name,
-                    "description": d.description,
-                    "allowed_types": d.allowed_types,
-                    "require_sources": d.require_sources,
-                    "has_directives": bool(d.directives_markdown),
-                }
-                for name, d in domains.items()
-            }
+            data = {name: d.to_resource_dict() for name, d in domains.items()}
             return {
                 "contents": [
                     {
@@ -742,22 +734,12 @@ class McpServer:
             domain_def = domains.get(domain_name)
             if domain_def is None:
                 raise InvalidArgumentError(f"Unknown domain '{domain_name}' (see vault://domains)")
-            if domain_def is not None and domain_def.directives_markdown:
-                return {
-                    "contents": [
-                        {
-                            "uri": uri,
-                            "mimeType": "text/markdown",
-                            "text": domain_def.directives_markdown,
-                        }
-                    ]
-                }
             return {
                 "contents": [
                     {
                         "uri": uri,
                         "mimeType": "text/markdown",
-                        "text": f"# {domain_name.capitalize()} Directives\n\nNo custom directives configured.",
+                        "text": domain_def.directives_text(),
                     }
                 ]
             }
