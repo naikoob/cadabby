@@ -193,6 +193,24 @@ def check_turn_invariants(scenario: ScenarioSpec, turn_rec: TurnRecord) -> list[
             ),
         )
     )
+
+    # 5. Harness turn completed cleanly (surface timeouts/crashes in Tier 1 and skip wasted Tier-2 judging).
+    if turn_rec.returncode == 0:
+        completed_detail = "Harness turn completed cleanly (exit 0)"
+    elif turn_rec.returncode == 124:
+        completed_detail = (
+            f"Harness turn timed out after {turn_rec.duration_ms / 1000:.1f}s (exit 124); "
+            "assistant output may be truncated"
+        )
+    else:
+        completed_detail = f"Harness turn exited abnormally (exit {turn_rec.returncode})"
+    results.append(
+        CheckResult(
+            id=f"turn{turn_rec.turn}:turn_completed",
+            passed=turn_rec.returncode == 0,
+            detail=completed_detail,
+        )
+    )
     return results
 
 

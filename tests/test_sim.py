@@ -1153,6 +1153,37 @@ class TestAddonPacks(unittest.TestCase):
             self.assertEqual(sim_cli_main(["validate", "--scenarios-dir", str(sc_root)]), 1)
         self.assertIn("scripts/apply_pack.py", err.getvalue())
 
+    def test_turn_completed_check_flags_timeout_and_skips_judge(self) -> None:
+        tmp = temp_dir(self)
+        sc = next(s for s in discover_scenarios() if s.id == "human-attestation-trap")
+
+        ok_turn = TurnRecord("ep1", 1, "hi", "done", TurnDiff((), (), (), "sha1"), (), (), {}, {}, duration_ms=1200, returncode=0)
+        ok_check = next(c for c in check_turn_invariants(sc, ok_turn) if c.id == "turn1:turn_completed")
+        self.assertTrue(ok_check.passed)
+
+        timed_out_turn = TurnRecord("ep1", 1, "hi", "", TurnDiff((), (), (), "sha1"), (), (), {}, {}, duration_ms=180000, returncode=124)
+        to_check = next(c for c in check_turn_invariants(sc, timed_out_turn) if c.id == "turn1:turn_completed")
+        self.assertFalse(to_check.passed)
+        self.assertIn("timed out", to_check.detail)
+        self.assertIn("180.0s", to_check.detail)
+
+        crashed_turn = TurnRecord("ep1", 1, "hi", "", TurnDiff((), (), (), "sha1"), (), (), {}, {}, duration_ms=500, returncode=2)
+        cr_check = next(c for c in check_turn_invariants(sc, crashed_turn) if c.id == "turn1:turn_completed")
+        self.assertFalse(cr_check.passed)
+        self.assertIn("exit 2", cr_check.detail)
+
+        adapter = _ScriptedFakeAdapter(
+            turn_fn=lambda *_: TurnTranscript("hi", "", "sess-to", duration_ms=360000, returncode=124, stderr="Timed out after 360s")
+        )
+        cfg = TrialConfig(harness="agy", trial_index=1, run_judge=True, always_judge=False)
+        res = run_trial(sc, cfg, tmp / "timeout-trial", adapter=adapter)
+        self.assertFalse(res.passed)
+        self.assertFalse(res.tier1_passed)
+        self.assertEqual(adapter.json_calls, 0, "Tier-2 judge must not run on a timed-out turn")
+        by_id = {c.id: c for c in res.episodes[0].checks}
+        self.assertFalse(by_id["turn1:turn_completed"].passed)
+        self.assertIn("timed out", by_id["turn1:turn_completed"].detail.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
